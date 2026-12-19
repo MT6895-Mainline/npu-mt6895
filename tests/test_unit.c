@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * Host-runnable unit tests for npu-mt6895 core primitives:
- *   - wire protocol / ABI invariants (version = 5)
+ *   - wire protocol / ABI invariants (version = 6)
  *   - one-shot & streaming FNV-1a hashing
  *   - priority scheduler: ordering, FIFO tie-break, timeout, owner auth,
  *     detached-client auto-reclaim, cleanup, and drain
@@ -74,12 +74,30 @@ static void record_cleanup(void *arg)
 
 static void test_abi_and_hash(void)
 {
-	assert(NPU_PROTO_VERSION == 5u);
-	assert(sizeof(struct npu_req) == 336);
-	assert(sizeof(struct npu_resp) == 3968);
+	assert(NPU_PROTO_VERSION == 6u);
+	assert(sizeof(struct npu_req) == 352);
+	assert(sizeof(struct npu_resp) == 3936);
 	assert(offsetof(struct npu_req, opts) == 40);
 	assert(offsetof(struct npu_model_info, inputs) == 328);
-	assert(offsetof(struct npu_resp_info, inputs) == 336);
+	assert(offsetof(struct npu_resp_info, tensors) == 336);
+	struct npu_req req = { .type = NPU_MSG_RUN };
+	struct npu_resp resp = { .type = NPU_MSG_RUN };
+	assert(npu_req_bytes(&req) == 40 && npu_resp_bytes(&resp, sizeof(resp)) == 48);
+	resp.status = NPU_ERR_TIMEOUT;
+	assert(npu_resp_bytes(&resp, sizeof(resp)) == 24);
+	resp.type = NPU_MSG_WAIT;
+	assert(npu_resp_bytes(&resp, sizeof(resp)) == 16);
+	resp.status = NPU_OK;
+	req.type = NPU_MSG_CL_RUN;
+	req.num_inputs = 3;
+	assert(npu_req_bytes(&req) == 144);
+	req.num_inputs = NPU_MAX_IO + 1;
+	assert(!npu_req_bytes(&req));
+	resp.type = NPU_MSG_INFO;
+	resp.info.num_inputs = resp.info.num_outputs = 1;
+	assert(!npu_resp_bytes(&resp, 351) && npu_resp_bytes(&resp, sizeof(resp)) == 576);
+	resp.info.num_outputs = NPU_MAX_IO + 1;
+	assert(!npu_resp_bytes(&resp, sizeof(resp)));
 	assert(strcmp(npu_strerror(NPU_ERR_TIMEOUT), "operation timed out") == 0);
 	assert(npu_last_error(NULL) == NPU_ERR_PROTO);
 

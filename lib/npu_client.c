@@ -41,14 +41,17 @@ struct npu_session {
 static int xfer(int sfd, const struct npu_req *req, const int *tx_fds, size_t tx_nfds,
 		struct npu_resp *resp, int *out_fd)
 {
-	struct iovec tx_iov = { .iov_base = (void *)req, .iov_len = sizeof(*req) };
+	size_t len = npu_req_bytes(req);
+	if (!len)
+		return NPU_ERR_PROTO;
+	struct iovec tx_iov = { .iov_base = (void *)req, .iov_len = len };
 	struct msghdr tx_msg = { .msg_iov = &tx_iov, .msg_iovlen = 1 };
 	char tx_cbuf[CMSG_SPACE(sizeof(int) * (NPU_MAX_IO * 2))];
 
 	if (tx_nfds > 0) {
 		if (tx_nfds > NPU_MAX_IO * 2 || !tx_fds)
 			return NPU_ERR_FDS;
-		memset(tx_cbuf, 0, sizeof(tx_cbuf));
+		memset(tx_cbuf, 0, CMSG_SPACE(sizeof(int) * tx_nfds));
 		tx_msg.msg_control = tx_cbuf;
 		tx_msg.msg_controllen = CMSG_SPACE(sizeof(int) * tx_nfds);
 		struct cmsghdr *cmsg = CMSG_FIRSTHDR(&tx_msg);
@@ -62,7 +65,7 @@ static int xfer(int sfd, const struct npu_req *req, const int *tx_fds, size_t tx
 	do {
 		n = sendmsg(sfd, &tx_msg, MSG_NOSIGNAL);
 	} while (n < 0 && errno == EINTR);
-	if (n != (ssize_t)sizeof(*req))
+	if (n != (ssize_t)len)
 		return NPU_ERR_IO;
 
 	struct iovec rx_iov = { .iov_base = resp, .iov_len = sizeof(*resp) };
@@ -97,8 +100,9 @@ static int xfer(int sfd, const struct npu_req *req, const int *tx_fds, size_t tx
 	}
 
 	int rc;
-	if (n != (ssize_t)sizeof(*resp) || (rx_msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
-	    resp->magic != NPU_PROTO_MAGIC || resp->version != NPU_PROTO_VERSION)
+	if ((size_t)n != npu_resp_bytes(resp, (size_t)n) || (rx_msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+	    resp->magic != NPU_PROTO_MAGIC || resp->version != NPU_PROTO_VERSION ||
+	    resp->type != req->type)
 		rc = NPU_ERR_PROTO;
 	else if (resp->status == NPU_OK && got != (out_fd ? 1u : 0u))
 		rc = NPU_ERR_FDS;
@@ -113,7 +117,11 @@ static int xfer(int sfd, const struct npu_req *req, const int *tx_fds, size_t tx
 
 static void init_req(struct npu_req *req, uint32_t type)
 {
-	memset(req, 0, sizeof(*req));
+	memset(req, 0, NPU_REQ_HEADER);
+	if (type == NPU_MSG_CL_RUN)
+		memset(&req->cl, 0, offsetof(struct npu_cl_launch, ranges));
+	if (type == NPU_MSG_CL_BUILD)
+		memset(req->model_id, 0, sizeof(req->model_id));
 	req->magic = NPU_PROTO_MAGIC;
 	req->version = NPU_PROTO_VERSION;
 	req->type = type;
@@ -190,7 +198,7 @@ int npu_get_caps(npu_ctx *ctx, struct npu_caps *out)
 	int rc = xfer(ctx->fd, &req, NULL, 0, &resp, NULL);
 	if (rc != NPU_OK)
 		return set_err(ctx, rc);
-	*out = resp.payload.caps;
+	*out = resp.caps;
 	return set_err(ctx, NPU_OK);
 }
 
@@ -205,7 +213,7 @@ static npu_session *open_session(npu_ctx *ctx, const struct npu_req *req,
 	}
 	struct npu_resp resp;
 	int rc = xfer(ctx->fd, req, fds, nfds, &resp, NULL);
-	const struct npu_resp_info *info = &resp.payload.info;
+	const struct npu_resp_info *info = &resp.info;
 	if (rc == NPU_OK && (!info->session_id || info->num_inputs > NPU_MAX_IO ||
 			     info->num_outputs > NPU_MAX_IO))
 		rc = NPU_ERR_PROTO;
@@ -261,6 +269,30 @@ npu_session *npu_open_fd(npu_ctx *ctx, int model_fd, uint32_t format,
 	return open_session(ctx, &req, &model_fd, 1);
 }
 
+/* A trailing zero keeps bounded parsers using strtod safe at page
+ * boundaries. The daemon maps this immutable source in place. */
+static int source_fd(const char *name, const char *data, size_t len)
+{
+	int fd = memfd_create(name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0)
+		return -1;
+	for (size_t off = 0; off < len;) {
+		ssize_t n = write(fd, data + off, len - off);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			goto fail;
+		off += (size_t)n;
+	}
+	if (ftruncate(fd, (off_t)len + 1) ||
+	    fcntl(fd, F_ADD_SEALS, NPU_IMMUTABLE_SEALS | F_SEAL_SEAL))
+		goto fail;
+	return fd;
+fail:
+	close(fd);
+	return -1;
+}
+
 npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
 				 const struct npu_open_opts *opts)
 {
@@ -269,22 +301,14 @@ npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
 		errno = EINVAL;
 		return NULL;
 	}
-	int mfd = memfd_create("npu-graph-json", MFD_CLOEXEC);
+	if (len > NPU_MAX_GRAPH_JSON_BYTES) {
+		set_err(ctx, NPU_ERR_SIZE);
+		return NULL;
+	}
+	int mfd = source_fd("npu-graph-json", json, len);
 	if (mfd < 0) {
 		set_err(ctx, NPU_ERR_IO);
 		return NULL;
-	}
-	size_t off = 0;
-	while (off < len) {
-		ssize_t n = write(mfd, json + off, len - off);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0) {
-			close(mfd);
-			set_err(ctx, NPU_ERR_IO);
-			return NULL;
-		}
-		off += (size_t)n;
 	}
 	struct npu_req req;
 	init_req(&req, NPU_MSG_GRAPH_OPEN);
@@ -338,7 +362,7 @@ int npu_get_info(const npu_session *sess, struct npu_model_info *info)
 	int rc = xfer(sess->ctx->fd, &req, NULL, 0, &resp, NULL);
 	if (rc != NPU_OK)
 		return set_err(sess->ctx, rc);
-	const struct npu_resp_info *src = &resp.payload.info;
+	const struct npu_resp_info *src = &resp.info;
 	if (src->session_id != sess->id || src->num_inputs != sess->num_inputs ||
 	    src->num_outputs != sess->num_outputs)
 		return set_err(sess->ctx, NPU_ERR_PROTO);
@@ -352,8 +376,8 @@ int npu_get_info(const npu_session *sess, struct npu_model_info *info)
 	info->options.ignored = src->ignored;
 	info->options.vendor_priority = src->vendor_priority;
 	npu_decode_opts(&info->options.effective, &src->effective);
-	memcpy(info->inputs, src->inputs, sizeof(info->inputs));
-	memcpy(info->outputs, src->outputs, sizeof(info->outputs));
+	memcpy(info->inputs, src->tensors, src->num_inputs * sizeof(*src->tensors));
+	memcpy(info->outputs, src->tensors + src->num_inputs, src->num_outputs * sizeof(*src->tensors));
 	return set_err(sess->ctx, NPU_OK);
 }
 
@@ -385,22 +409,10 @@ npu_session *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *sou
 		errno = E2BIG;
 		return NULL;
 	}
-	int mfd = memfd_create("npu-cl-src", MFD_CLOEXEC);
+	int mfd = source_fd("npu-cl-src", source, len);
 	if (mfd < 0) {
 		set_err(ctx, NPU_ERR_IO);
 		return NULL;
-	}
-	size_t off = 0;
-	while (off < len) {
-		ssize_t n = write(mfd, source + off, len - off);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0) {
-			close(mfd);
-			set_err(ctx, NPU_ERR_IO);
-			return NULL;
-		}
-		off += (size_t)n;
 	}
 	struct npu_req req;
 	init_req(&req, NPU_MSG_CL_BUILD);
@@ -436,6 +448,10 @@ int npu_cl_run(npu_session *sess, const struct npu_cl_launch_desc *desc,
 		const struct npu_cl_buffer_arg *b = &desc->buffers[i];
 		if (b->fd < 0 || b->mode < NPU_CL_BUF_READ || b->mode > NPU_CL_BUF_RW)
 			return set_err(sess->ctx, NPU_ERR_PROTO);
+		if (!b->bytes || b->bytes > NPU_MAX_TENSOR_BYTES || b->offset > INT64_MAX - b->bytes)
+			return set_err(sess->ctx, NPU_ERR_SIZE);
+		req.cl.ranges[i].offset = b->offset;
+		req.cl.ranges[i].bytes = b->bytes;
 		fds[i] = b->fd;
 		req.cl.buf_modes |= b->mode << (2 * i);
 	}

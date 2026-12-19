@@ -33,7 +33,8 @@ npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
 void npu_close(npu_session *sess);
 
 /* Query current tensor descriptors and DMA-BUF path from the daemon.
- * DLA can report NPU_DMABUF_UNKNOWN until the first inference. */
+ * Only inputs[0..num_inputs) and outputs[0..num_outputs) are populated.
+ * DLA and TFLite can report NPU_DMABUF_UNKNOWN before the first run. */
 int npu_get_info(const npu_session *sess, struct npu_model_info *info);
 
 /* Ask the server to allocate a fresh DMA-BUF fd sized for tensor I/O. */
@@ -64,7 +65,8 @@ int npu_cancel(npu_session *sess, uint64_t job_id);
 /* Compile an OpenCL 1.2 kernel for MVPU and return a session handle. */
 npu_session *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *source);
 
-/* Buffer arguments precede trailing 32-bit scalar arguments. */
+/* Each buffer argument needs a nonzero byte length and a byte offset.
+ * Buffer arguments precede trailing 32-bit scalar arguments. */
 int npu_cl_run(npu_session *sess, const struct npu_cl_launch_desc *desc,
 	       struct npu_profile *profile);
 

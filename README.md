@@ -17,8 +17,8 @@ The launcher mounts vendor libraries read-only. The bionic daemon resolves entry
 | Backend | Vendor library | Client API | Status |
 | --- | --- | --- | --- |
 | `.dla` models | `libneuron_runtime.5.so` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (zero-copy `fd>=0`) |
-| `.tflite` models | `libtflite_mtk.so` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (deep fusion, low latency, disk cache) |
-| MVPU OpenCL 1.2 | `libmvpu_runtime.so` | `npu_cl_build` / `npu_cl_run` | Working (native `clCreateBatchMTK` verified) |
+| `.tflite` models | `libtflite_mtk.so` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Direct DMA-BUF import for fully delegated FP32 and UINT8 models, deep fusion, low latency, disk cache |
+| MVPU OpenCL 1.2 | `libmvpu_runtime.so` | `npu_cl_build` / `npu_cl_run` | DMA-BUF import, byte ranges and native `clCreateBatchMTK` |
 | JSON dynamic graph | `libneuron_adapter_mgvi.so` | `npu_open_graph_json` / `npu_run` / `npu_submit` | FP32 arithmetic and UINT8 activations tested |
 | Hardware EDMA | `libapusys_edma.so` | `npu_edma_run` | COPY, PAD, ROTATE and Bayer conversion tested |
 
@@ -35,7 +35,7 @@ The launcher mounts vendor libraries read-only. The bionic daemon resolves entry
 - `tests/test_rpc.py` and `tests/mock_neuron.c` exercise the host daemon and client over a real socket with a controlled Neuron test double (Linux, Python 3.8+)
 - `tests/test_npu.c` and `tests/test_backends.c` cover device inference, EDMA and Graph. Use `test-npu /run/npu-mt6895/npu.sock --backends` for EDMA and Graph only.
 
-Use `npu-cli caps` for per-backend functions, settings, metadata and resource limits. `npu-cli info <path>` shows the tensor fields known for the model. `npu-cli run <path> --async --zeros` prints queue, transfer and execution times.
+Use `npu-cli caps` for per-backend functions, settings, metadata and resource limits. `npu-cli info <path>` shows the tensor fields known for the model. `npu-cli run <path> --async --zeros` prints queue, transfer and execution times and the actual FD import status.
 
 ## Build & Test
 

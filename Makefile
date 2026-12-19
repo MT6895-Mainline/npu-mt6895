@@ -37,7 +37,7 @@ $(BUILD_DIR)/test-npu: tests/test_npu.c tests/test_backends.c $(BUILD_DIR)/libnp
 	$(HOST_CC) $(CFLAGS) tests/test_npu.c tests/test_backends.c $(BUILD_DIR)/libnpu-mt6895.a -lm -o $@
 
 DAEMON_SRCS := daemon/npud.c daemon/ipc.c daemon/scheduler.c daemon/backend_neuron.c \
-	       daemon/backend_tflite.c daemon/tflite_meta.c daemon/backend_mvpu.c \
+	       daemon/backend_tflite.c daemon/tflite_import.c daemon/tflite_meta.c daemon/backend_mvpu.c \
 	       daemon/backend_graph.c daemon/backend_edma.c
 
 $(BUILD_DIR)/npud: $(DAEMON_SRCS) daemon/npud_internal.h daemon/scheduler.h $(IPC_HEADERS) | $(BUILD_DIR)

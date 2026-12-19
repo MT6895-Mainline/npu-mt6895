@@ -19,6 +19,8 @@ int npu_cl_run(npu_session *sess, const struct npu_cl_launch_desc *desc,
 | `work_dim` | `1`, `2`, or `3` |
 | Buffer args | `0..NPU_MAX_IO` (`16`), **must come first** in kernel signature |
 | `buffers[i].mode` | Set each FD to `NPU_CL_BUF_READ`, `NPU_CL_BUF_WRITE` or `NPU_CL_BUF_RW`. Zero is invalid. |
+| `buffers[i].offset` | First byte in the DMA-BUF. The kernel sees this as byte zero. |
+| `buffers[i].bytes` | Required length in bytes, from 1 to `NPU_MAX_TENSOR_BYTES`. The entire range must fit in the FD. |
 | Scalar args | `0..NPU_CL_MAX_SCALARS` (`8`) trailing 32-bit values (`int32`/`uint32`/`float`) |
 | `repeat` | 0 or 1 for a single launch. 2 through 255 require `caps.mvpu.flags & NPU_CAP_MVPU_BATCH`. |
 | Hardware `MaxWG` | `64` |
@@ -26,7 +28,9 @@ int npu_cl_run(npu_session *sess, const struct npu_cl_launch_desc *desc,
 
 ## Implementation Notes
 
-The client encodes directions from the descriptor. The daemon uploads readable buffers once, submits the specified number of launches and reads back writable buffers once. A missing Batch extension returns `NPU_ERR_UNSUPPORTED` for repeated launches. [Profiling](API.md#profiling) measures execution of the complete batch.
+On the verified K50 library, the daemon imports whole DMA-BUF arguments using the MTK extension to `clCreateBuffer`. A subrange, an unavailable extension or an import failure selects a temporary OpenCL buffer for that argument. This can be mixed with other directly imported arguments. Check `profile.flags & NPU_PROFILE_DIRECT` to see whether all buffers used direct import.
+
+The daemon uploads readable staged ranges once before the batch and reads writable staged ranges back once after it. Bytes outside those ranges remain unchanged. Use `NPU_CL_BUF_RW` if the kernel needs to preserve existing data within a writable range. A missing Batch extension returns `NPU_ERR_UNSUPPORTED` for repeated launches. [Profiling](API.md#profiling) measures execution of the complete batch.
 
 The kernel driver caps 32-bit code-domain allocations below `0xfffff000` to avoid MVPU protection-table overflow.
 
@@ -48,7 +52,8 @@ struct npu_cl_launch_desc desc = {
     .work_dim = 1,
     .gsz = { 1024 },
     .num_buffers = 1,
-    .buffers = { { .fd = fd, .mode = NPU_CL_BUF_RW } },
+    .buffers = { { .fd = fd, .mode = NPU_CL_BUF_RW, .offset = 0,
+                   .bytes = 1024 * sizeof(int32_t) } },
     .repeat = 4,
 };
 struct npu_profile profile;

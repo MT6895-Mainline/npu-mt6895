@@ -56,6 +56,7 @@ enum {
 
 struct tfl_api {
 	void *so;
+	bool import_fd;
 	int  (*options_create)(void **opt);
 	int  (*options_set_accel_mode)(void *opt, int mode);
 	int  (*options_set_allow_fp16)(void *opt, bool allow);
@@ -163,6 +164,7 @@ static int ensure_tflite_loaded(void)
 		return -1;
 	}
 	g_tfl.so = so;
+	g_tfl.import_fd = !g_cfg.force_copy && tflite_has_adapter() && tflite_init_import(so);
 	fprintf(stderr, "npud: loaded %s\n", g_cfg.tflite_lib);
 	return 0;
 }
@@ -186,6 +188,8 @@ struct npu_backend_caps tflite_caps(void)
 	if (!tflite_has_adapter())
 		return caps;
 	caps.flags |= NPU_CAP_NEURON;
+	if (g_tfl.import_fd)
+		caps.flags |= NPU_CAP_DMABUF_DIRECT;
 	caps.options |= NPU_OPT_DISABLE_FP16 | NPU_OPT_BOOST_HINT;
 	/* DISALLOW_NNAPI_CPU cannot enforce full delegation to Neuron. */
 	if (g_tfl.options_set_deep_fusion) caps.options |= NPU_OPT_DEEP_FUSION;
@@ -343,6 +347,9 @@ int tflite_load_model(struct model_entry *m, const struct npu_open_opts *opts)
 	m->num_inputs = (uint32_t)ni;
 	m->num_outputs = (uint32_t)no;
 	m->rt = rt;
+	if (g_tfl.import_fd && m->options.effective.accel_mode == NPU_ACCEL_NEURON)
+		m->tfl_delegate = tflite_find_delegate(m);
+	m->dmabuf_mode = m->tfl_delegate ? -1 : 0;
 	fprintf(stderr, "npud: loaded TFLite model '%s' (%u in, %u out)\n",
 		m->id, m->num_inputs, m->num_outputs);
 	return NPU_OK;
@@ -353,6 +360,12 @@ int tflite_run_model(struct model_entry *m, const int *fds, size_t nfds,
 		     struct npu_profile *profile)
 {
 	*status_out = NPU_OK;
+	int direct_rc;
+	if (m->tfl_delegate && tflite_invoke_imported(m, fds, nfds, g_tfl.invoke, profile, &direct_rc)) {
+		if (!direct_rc)
+			m->dmabuf_mode = 1;
+		return direct_rc;
+	}
 	if (map_dmabuf_tensors(m, fds, nfds, mapped, map_len) != 0) {
 		*status_out = NPU_ERR_IO;
 		return -1;
@@ -392,6 +405,7 @@ int tflite_run_model(struct model_entry *m, const int *fds, size_t nfds,
 	}
 	profile->transfer_us += now_us() - start;
 	profile->flags |= NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER;
+	m->dmabuf_mode = 0;
 	return 0;
 }
 

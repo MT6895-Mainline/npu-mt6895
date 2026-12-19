@@ -56,10 +56,14 @@ test-npu /run/npu-mt6895/npu.sock --backends
 test-npu /run/npu-mt6895/npu.sock /opt/npu-models/unet_bayer_fast_npu.tflite
 ```
 
+## IPC
+
+The client and daemon use protocol 6 with one exact-length request and response per RPC. Both sides validate the message type and payload size. A synchronous inference uses 40 request bytes and 48 response bytes. An asynchronous submit and successful wait use 160 bytes in total. These sizes exclude ancillary FD data. Model opens return a session ID and I/O counts. Only `npu_get_info()` transfers tensor descriptors, limited to the active inputs and outputs.
+
 ## Verification Baseline (Redmi K50, 2026-12-19)
 
 - Kernel `7.3.6-gd26ec71dfd56-dirty #30`, `CONFIG_MTK_APUSYS_MT6895=m`, `rubens-test npu` 8/8 passed.
-- `npu_get_caps()` reported `backends=0x1f` for DLA, TFLite, MVPU, Graph and EDMA. DLA reported direct DMA-BUF access by default and the copy path with `--no-dmabuf-fd`. TFLite reported the copy path.
+- `npu_get_caps()` reported `backends=0x1f` for DLA, TFLite, MVPU, Graph and EDMA. DLA reported direct DMA-BUF access by default and the copy path with `--no-dmabuf-fd`.
 - The TFLite delegate took all 40 nodes of `unet_bayer_fast_npu.tflite`.
 - During a 3.07 s TFLite open, a second connection completed 187 capability queries with a median latency of 342 µs and a maximum of 808 µs in one run.
 - Waiting from a different session or connection left the result available to the owner. Closing a session with 64 outstanding DLA jobs let another client submit once those jobs finished, while the first connection remained open. Idle exit returned the 180 MiB VLM allocation to zero.
@@ -70,7 +74,8 @@ test-npu /run/npu-mt6895/npu.sock /opt/npu-models/unet_bayer_fast_npu.tflite
 
 - An isolated daemon reported all five backends, two MDLA cores and 64 job slots. Five DLA submissions produced five epoll notifications. Four completed and the fifth was canceled while queued. Each result could be collected once.
 - The TFLite UINT8 RELU test exposed shape `1×64×64×4`, scale `0.125` and zero point `128`. All 16,384 output codes matched the reference. The FP32 TFLite model, direct and forced-copy DLA paths, JSON graphs and EDMA operations also passed.
-- MVPU `vec_mix` produced zero mismatches for both a single launch and a native two-launch batch. The APU watchdog interrupt count remained zero.
+- The FP32 UNet and UINT8 RELU models ran with direct DMA-BUF import. UNet produced byte-identical output with direct import and forced copies for zero input.
+- MVPU `vec_mix` produced zero mismatches for both a single launch and a native two-launch batch with directly imported DMA-BUFs. Writing 64 KiB into a 1 MiB allocation at offsets 0 and 8196 left all guard bytes intact. The APU watchdog interrupt count remained zero.
 
 ### Worker pool measurements
 

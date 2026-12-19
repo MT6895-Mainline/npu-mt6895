@@ -51,6 +51,9 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 	if (fill_byte && info->inputs[0].dtype == NPU_DTYPE_FP32) {
 		for (size_t i = 0; i < in_sz / sizeof(float); i++)
 			((float *)pi)[i] = (float)(i % 256) / 256.0f;
+	} else if (fill_byte && info->inputs[0].dtype == NPU_DTYPE_UINT8) {
+		for (size_t i = 0; i < in_sz; i++)
+			((uint8_t *)pi)[i] = (uint8_t)i;
 	} else {
 		memset(pi, fill_byte, in_sz);
 	}
@@ -63,8 +66,11 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 
 	struct npu_profile profile = {0};
 	int rc = npu_run(sess, &in_fd, 1, &out_fd, 1, &profile);
-	if (!rc && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_TRANSFER | NPU_PROFILE_EXEC))
+	if (!rc && (profile.flags & ~NPU_PROFILE_DIRECT) != (NPU_PROFILE_QUEUE | NPU_PROFILE_TRANSFER | NPU_PROFILE_EXEC))
 		rc = NPU_ERR_PROTO;
+	if (!rc && info->backend == NPU_BACKEND_TFLITE)
+		printf("TFLite direct=%d transfer=%" PRIu64 " us\n",
+		       !!(profile.flags & NPU_PROFILE_DIRECT), profile.transfer_us);
 	*out_us = profile.exec_us;
 	if (rc == NPU_OK) {
 		dmabuf_sync(out_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
@@ -76,6 +82,59 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 	close(in_fd);
 	close(out_fd);
 	return rc;
+}
+
+/* Mix two normal inputs with a slice of a larger output. Check both
+ * guards byte-for-byte, including a non-page-aligned start. */
+static int check_cl_slices(npu_ctx *ctx, npu_session *cl, struct npu_cl_launch_desc desc,
+			   const int32_t *expected)
+{
+	const size_t capacity = 1024 * 1024;
+	int fd;
+	if (npu_alloc_dmabuf(ctx, capacity, &fd))
+		return 1;
+	uint8_t *out = mmap(NULL, capacity, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (out == MAP_FAILED) {
+		close(fd);
+		return 1;
+	}
+	struct npu_cl_buffer_arg *arg = &desc.buffers[2];
+	size_t bytes = arg->bytes;
+	arg->fd = fd;
+	desc.repeat = 1;
+	int fail = 0;
+	const size_t offsets[] = { 0, 8196 };
+	for (unsigned j = 0; j < 2; ++j) {
+		size_t off = offsets[j];
+		arg->offset = off;
+		dmabuf_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+		memset(out, 0xa5, capacity);
+		dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+		struct npu_profile profile;
+		if (npu_cl_run(cl, &desc, &profile) || (profile.flags & NPU_PROFILE_DIRECT)) {
+			fail = 1;
+			break;
+		}
+		dmabuf_sync(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+		for (size_t i = 0; i < capacity; ++i) {
+			uint8_t want = i >= off && i < off + bytes ? ((const uint8_t *)expected)[i - off] : 0xa5;
+			if (out[i] != want) {
+				fail = 1;
+				break;
+			}
+		}
+		dmabuf_sync(fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+	}
+	arg->offset = capacity - bytes + 1;
+	fail |= npu_cl_run(cl, &desc, NULL) != NPU_ERR_SIZE;
+	arg->offset = UINT64_MAX;
+	fail |= npu_cl_run(cl, &desc, NULL) != NPU_ERR_SIZE;
+	arg->offset = arg->bytes = 0;
+	fail |= npu_cl_run(cl, &desc, NULL) != NPU_ERR_SIZE;
+	printf("%s: MVPU 64 KiB slices in 1 MiB output, guards and bounds\n", fail ? "FAIL" : "PASS");
+	munmap(out, capacity);
+	close(fd);
+	return fail;
 }
 
 int main(int argc, char **argv)
@@ -225,8 +284,8 @@ int main(int argc, char **argv)
 			dmabuf_sync(fds[1], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 			struct npu_cl_launch_desc desc = {
 				.work_dim = 1, .gsz = { (uint32_t)n }, .num_buffers = 3,
-				.buffers = { {fds[0], NPU_CL_BUF_READ}, {fds[1], NPU_CL_BUF_READ},
-					     {fds[2], NPU_CL_BUF_WRITE} },
+				.buffers = { {fds[0], NPU_CL_BUF_READ, 0, bytes}, {fds[1], NPU_CL_BUF_READ, 0, bytes},
+					     {fds[2], NPU_CL_BUF_WRITE, 0, bytes} },
 				.num_scalars = 2, .scalars = { (uint32_t)bias, (uint32_t)n },
 			};
 			struct npu_caps caps;
@@ -236,7 +295,9 @@ int main(int argc, char **argv)
 			for (desc.repeat = 1; desc.repeat <= launches; desc.repeat++) {
 				struct npu_profile profile;
 				int rc = npu_cl_run(cl, &desc, &profile);
-				if (!rc && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER))
+				if (!rc && ((profile.flags & ~NPU_PROFILE_DIRECT) !=
+					    (NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER) ||
+					    ((profile.flags & NPU_PROFILE_DIRECT) && profile.transfer_us)))
 					rc = NPU_ERR_PROTO;
 				if (rc != NPU_OK) {
 					fprintf(stderr, "FAIL: npu_cl_run: %s\n", npu_strerror(rc));
@@ -256,11 +317,15 @@ int main(int argc, char **argv)
 						fprintf(stderr, "FAIL: MVPU vec_mix mismatches=%d\n", mm);
 						fails++;
 					} else {
-						printf("PASS: MVPU OpenCL vec_mix n=%d repeat=%u exec=%" PRIu64 " us (0 mismatches)\n",
-						       n, desc.repeat, profile.exec_us);
+						printf("PASS: MVPU OpenCL vec_mix n=%d repeat=%u direct=%d transfer=%" PRIu64 " us exec=%" PRIu64 " us (0 mismatches)\n",
+						       n, desc.repeat, !!(profile.flags & NPU_PROFILE_DIRECT),
+						       profile.transfer_us, profile.exec_us);
 					}
 				}
 			}
+			dmabuf_sync(fds[2], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+			fails += check_cl_slices(c1, cl, desc, o);
+			dmabuf_sync(fds[2], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 			munmap(a, bytes);
 			munmap(b, bytes);
 			munmap(o, bytes);

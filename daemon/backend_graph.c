@@ -8,7 +8,6 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <dlfcn.h>
-#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -20,7 +19,6 @@
 
 #include "npud_internal.h"
 
-#define MAX_GRAPH_JSON_BYTES (2u * 1024u * 1024u)
 #define MAX_GRAPH_OPCODES    64u
 #define MAX_GRAPH_TENSORS    256u
 #define MAX_GRAPH_OPS        256u
@@ -781,12 +779,12 @@ static int graph_info(const struct g_spec *spec, struct npu_resp_info *info)
 	for (uint32_t i = 0; i < spec->num_in; i++) {
 		if (spec->ins[i] >= spec->num_tensors)
 			return NPU_ERR_PROTO;
-		info->inputs[i] = descs[spec->ins[i]];
+		info->tensors[i] = descs[spec->ins[i]];
 	}
 	for (uint32_t i = 0; i < spec->num_out; i++) {
 		if (spec->outs[i] >= spec->num_tensors)
 			return NPU_ERR_PROTO;
-		info->outputs[i] = descs[spec->outs[i]];
+		info->tensors[spec->num_in + i] = descs[spec->outs[i]];
 	}
 	info->num_inputs = spec->num_in;
 	info->num_outputs = spec->num_out;
@@ -802,7 +800,8 @@ static int acquire_graph(struct session_entry *s, char **json, size_t len,
 	if (rc)
 		return rc;
 	struct model_entry *m;
-	rc = reserve_model(s, false, *json, len, npu_hash_bytes(*json, len), opts, &m);
+	uint64_t hash = (opts->flags & NPU_OPT_NO_CACHE) ? 0 : npu_hash_bytes(*json, len);
+	rc = reserve_model(s, false, *json, len, hash, opts, &m);
 	if (rc != NPU_OK || !m)
 		return rc;
 
@@ -813,8 +812,8 @@ static int acquire_graph(struct session_entry *s, char **json, size_t len,
 		m->options = options;
 		m->num_inputs = info->num_inputs;
 		m->num_outputs = info->num_outputs;
-		memcpy(m->inputs, info->inputs, sizeof(m->inputs));
-		memcpy(m->outputs, info->outputs, sizeof(m->outputs));
+		memcpy(m->inputs, info->tensors, m->num_inputs * sizeof(*m->inputs));
+		memcpy(m->outputs, info->tensors + m->num_inputs, m->num_outputs * sizeof(*m->outputs));
 		rc = NPU_OK;
 	}
 	publish_model(s, m, rc);
@@ -842,31 +841,21 @@ void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
 		if (npu_validate_opts(&opts))
 			goto done;
 	}
-	if (!req->alloc_bytes ||
-	    req->alloc_bytes > MAX_GRAPH_JSON_BYTES)
+	if (!req->alloc_bytes || req->alloc_bytes > NPU_MAX_GRAPH_JSON_BYTES)
 		goto done;
 	size_t len = (size_t)req->alloc_bytes;
-	json = malloc(len + 1);
+	json = map_source(fds[0], len);
+	if (!json)
+		goto done;
 	spec = calloc(1, sizeof(*spec));
-	if (!json || !spec) {
+	if (!spec) {
 		rc = NPU_ERR_NOMEM;
 		goto done;
 	}
-	for (size_t off = 0; off < len;) {
-		ssize_t n = pread(fds[0], json + off, len - off, (off_t)off);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0) {
-			rc = NPU_ERR_IO;
-			goto done;
-		}
-		off += (size_t)n;
-	}
-	json[len] = '\0';
 	if (parse_graph_json(json, len, spec) != 0)
 		goto done;
 	init_resp(&resp, NPU_OK);
-	rc = graph_info(spec, &resp.payload.info);
+	rc = graph_info(spec, &resp.info);
 	if (rc != NPU_OK)
 		goto done;
 	s = alloc_session_slot(cidx);
@@ -874,9 +863,9 @@ void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
 		rc = NPU_ERR_LIMIT;
 		goto done;
 	}
-	rc = acquire_graph(s, &json, len, &opts, spec, &resp.payload.info);
+	rc = acquire_graph(s, &json, len, &opts, spec, &resp.info);
 	if (rc == NPU_OK)
-		fill_info(&resp.payload.info, s, &g_models[s->model_idx]);
+		resp.info.session_id = s->id;
 done:
 	if (rc != NPU_OK) {
 		if (s)
@@ -884,10 +873,11 @@ done:
 		init_resp(&resp, rc);
 	}
 	free(spec);
-	free(json);
+	if (json)
+		munmap(json, req->alloc_bytes + 1);
 	for (size_t i = 0; i < nfds; i++)
 		close(fds[i]);
-	send_resp(cfd, &resp, NULL, 0);
+	send_resp(cfd, req->type, &resp, NULL, 0);
 }
 
 int graph_run_model(struct model_entry *m, const int *fds, size_t nfds,
@@ -915,7 +905,7 @@ int graph_run_model(struct model_entry *m, const int *fds, size_t nfds,
 	uint64_t start = now_us();
 	int rc = g_na.exec_compute(exec);
 	profile->exec_us = now_us() - start;
-	profile->flags |= NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER;
+	profile->flags |= NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER | NPU_PROFILE_DIRECT;
 	if (rc == 0)
 		status = NPU_OK;
 	else

@@ -225,6 +225,7 @@ struct npu_option_status {
 #define NPU_PROFILE_QUEUE     (1u << 0)
 #define NPU_PROFILE_TRANSFER  (1u << 1)
 #define NPU_PROFILE_EXEC      (1u << 2)
+#define NPU_PROFILE_DIRECT    (1u << 3) /* all I/O passed to the backend by FD */
 
 struct npu_profile {
 	uint64_t queue_us;
@@ -237,6 +238,8 @@ struct npu_profile {
 struct npu_cl_buffer_arg {
 	int fd;
 	uint32_t mode;        /* NPU_CL_BUF_READ, WRITE or RW */
+	uint64_t offset;      /* first byte visible to the kernel */
+	uint64_t bytes;       /* required, nonzero logical length */
 };
 
 struct npu_cl_launch_desc {

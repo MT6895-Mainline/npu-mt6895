@@ -2,11 +2,14 @@
 #ifndef NPU_MT6895_PROTO_H
 #define NPU_MT6895_PROTO_H
 
+#include <stddef.h>
 #include <string.h>
 #include "npu_types.h"
 
 #define NPU_PROTO_MAGIC      0x524e5055u /* "RNPU" */
-#define NPU_PROTO_VERSION    5u
+#define NPU_PROTO_VERSION    6u
+#define NPU_MAX_GRAPH_JSON_BYTES (2u * 1024u * 1024u)
+#define NPU_IMMUTABLE_SEALS  (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK)
 
 /* The server sends admission status before the client sends its first RPC. */
 struct npu_greeting {
@@ -125,6 +128,9 @@ struct npu_cl_launch {
 	uint32_t scalars[NPU_CL_MAX_SCALARS]; /* Trailing 32-bit scalar kernel args */
 	uint32_t buf_modes;                   /* 2 bits per buffer fd (NPU_CL_BUF_*) */
 	uint32_t repeat;
+	struct {
+		uint64_t offset, bytes;
+	} ranges[NPU_MAX_IO];
 };
 
 struct npu_req {
@@ -156,28 +162,81 @@ struct npu_resp_info {
 	uint32_t ignored;
 	uint32_t vendor_priority;
 	struct npu_wire_opts effective;
-	struct npu_tensor_desc inputs[NPU_MAX_IO];
-	struct npu_tensor_desc outputs[NPU_MAX_IO];
+	struct npu_tensor_desc tensors[NPU_MAX_IO * 2]; /* inputs followed by outputs */
 };
 
 struct npu_resp {
 	uint32_t magic;
 	uint32_t version;
 	int32_t  status;     /* enum npu_status */
-	uint32_t flags;
+	uint32_t type;
 	union {
-		struct npu_profile profile;
-		uint64_t job_id; /* SUBMIT */
-	};
-	union {
+		struct npu_profile   profile;
+		uint64_t             job_id;
 		struct npu_resp_info info;
 		struct npu_caps      caps;
-	} payload;
+	};
 };
 
+/* SOCK_SEQPACKET frames the payload. Validate its exact length on both ends
+ * before reading any optional fields. The structs are receive capacities. */
+#define NPU_REQ_HEADER  offsetof(struct npu_req, model_id)
+#define NPU_RESP_HEADER offsetof(struct npu_resp, profile)
+#define NPU_OPEN_RESULT offsetof(struct npu_resp_info, dmabuf_mode)
+#define NPU_INFO_BASE   offsetof(struct npu_resp_info, tensors)
+
+static inline size_t npu_req_bytes(const struct npu_req *r)
+{
+	size_t len = NPU_REQ_HEADER;
+	switch (r->type) {
+	case NPU_MSG_OPEN_FD:    return len + (r->alloc_bytes ? sizeof(r->opts) : 0);
+	case NPU_MSG_GRAPH_OPEN: return len + (r->flags ? sizeof(r->opts) : 0);
+	case NPU_MSG_CL_BUILD:   return len + sizeof(r->model_id);
+	case NPU_MSG_CL_RUN:
+		if (r->num_inputs > NPU_MAX_IO)
+			return 0;
+		return len + offsetof(struct npu_cl_launch, ranges) +
+		       r->num_inputs * sizeof(r->cl.ranges[0]);
+	case NPU_MSG_EDMA_RUN:   return len + sizeof(r->edma);
+	case NPU_MSG_WAIT:
+	case NPU_MSG_CANCEL:     return len + sizeof(r->job_id);
+	default:                 return len;
+	}
+}
+
+static inline size_t npu_resp_bytes(const struct npu_resp *r, size_t available)
+{
+	if (available < NPU_RESP_HEADER)
+		return 0;
+	size_t len = NPU_RESP_HEADER;
+	if (r->status != NPU_OK) {
+		if (r->type == NPU_MSG_RUN && r->status == NPU_ERR_TIMEOUT)
+			len += sizeof(r->job_id);
+		return len;
+	}
+	switch (r->type) {
+	case NPU_MSG_INFO:
+		if (available < len + NPU_INFO_BASE || r->info.num_inputs > NPU_MAX_IO ||
+		    r->info.num_outputs > NPU_MAX_IO)
+			return 0;
+		return len + NPU_INFO_BASE +
+		       (r->info.num_inputs + r->info.num_outputs) * sizeof(r->info.tensors[0]);
+	case NPU_MSG_OPEN_FD:
+	case NPU_MSG_GRAPH_OPEN:
+	case NPU_MSG_CL_BUILD:  return len + NPU_OPEN_RESULT;
+	case NPU_MSG_CAPS:      return len + sizeof(r->caps);
+	case NPU_MSG_SUBMIT:    return len + sizeof(r->job_id);
+	case NPU_MSG_RUN:
+	case NPU_MSG_WAIT:
+	case NPU_MSG_CL_RUN:
+	case NPU_MSG_EDMA_RUN:  return len + sizeof(r->profile);
+	default:                return len;
+	}
+}
+
 /* Both the bionic daemon and glibc client must agree on these layouts. */
-_Static_assert(sizeof(struct npu_req) == 336, "request");
-_Static_assert(sizeof(struct npu_resp) == 3968, "response");
+_Static_assert(sizeof(struct npu_req) == 352, "request");
+_Static_assert(sizeof(struct npu_resp) == 3936, "response");
 _Static_assert(sizeof(struct npu_caps) == 104, "capabilities");
 _Static_assert(sizeof(struct npu_tensor_desc) == 112, "tensor descriptor");
 _Static_assert(sizeof(struct npu_edma_desc) == 44, "EDMA descriptor");

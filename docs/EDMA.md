@@ -20,6 +20,8 @@ For Bayer conversion the minimum source pitch is `width × bits / 8` and the min
 
 The daemon checks each plane through its last active byte before importing either FD. It validates the full 64-bit device address and length for both imports and the descriptor allocation before encoding 32-bit addresses. A zero address or a span crossing the 4 GiB boundary returns `NPU_ERR_SIZE` before submission. PAD and Bayer operations accept active row lengths up to 65535 bytes. Invalid dimensions, unsupported formats and insufficient capacity return an error. A failed hardware submission can leave partial output, so only use the destination after `NPU_OK`.
 
+The daemon reuses the device descriptor allocation and command header for each operation. Full batches and short final batches use separate command buffers sized to the active descriptors. MDW tracks command buffers separately from device memory, so submission still copies the active descriptors once. Source and destination pixels stay in their original DMA-BUFs. Scratch allocations above 64 KiB and failed submissions are released immediately.
+
 ## Device verification
 
 Run `test-npu /run/npu-mt6895/npu.sock --backends` on a K50 with the matching daemon. [The tests](../tests/test_backends.c) compare active pixels against CPU references and check the pitch gaps and the guard area after the final row. Cases include unequal strides, descriptor batches, rectangular rotations, asymmetric padding, RAW10 and RAW12.

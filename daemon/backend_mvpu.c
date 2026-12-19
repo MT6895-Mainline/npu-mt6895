@@ -4,7 +4,6 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <errno.h>
 #include <linux/dma-buf.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,6 +39,7 @@ enum {
 	CL_DEVICE_MAX_WORK_GROUP_SIZE = 0x1004,
 	CL_BOOL_TRUE = 1,
 	CL_DEV_TYPE_ALL = 0xFFFFFFFFULL,
+	CL_IMPORT_DMA_BUF_MTK = 1ULL << 16,
 	CL_MEM_RW = 1ULL << 0,
 	CL_MEM_WO = 1ULL << 1,
 	CL_MEM_RO = 1ULL << 2,
@@ -47,6 +47,7 @@ enum {
 };
 
 struct cl_api {
+	bool import_fd;
 	void *so;
 	cl_int (*GetDeviceInfo)(cl_device_id, cl_uint, size_t, void *, size_t *);
 	cl_int (*GetPlatformIDs)(cl_uint, cl_platform_id *, cl_uint *);
@@ -145,6 +146,11 @@ static int discover_mvpu(void)
 		fprintf(stderr, "npud: MVPU OpenCL discovery failed\n");
 		return NPU_ERR_BACKEND;
 	}
+	static const uint8_t build[] = {
+		0xd6, 0x4e, 0x04, 0x92, 0x0b, 0xa2, 0x0d, 0xb3,
+		0x0a, 0xde, 0x99, 0x39, 0xf2, 0x2a, 0xb6, 0x2d,
+	};
+	g_cl.import_fd = !g_cfg.force_copy && vendor_build(g_cl.CreateBuffer, build);
 	g_cl.dev = dev;
 	return NPU_OK;
 }
@@ -168,6 +174,8 @@ struct npu_backend_caps mvpu_caps(uint32_t *max_wg_size)
 	if (!g_cl.dev)
 		return caps;
 	caps.flags = NPU_CAP_PROFILE | (has_batch() ? NPU_CAP_MVPU_BATCH : 0);
+	if (g_cl.import_fd)
+		caps.flags |= NPU_CAP_DMABUF_DIRECT;
 	size_t size = 0;
 	if (max_wg_size && g_cl.GetDeviceInfo &&
 	    g_cl.GetDeviceInfo(g_cl.dev, CL_DEVICE_MAX_WORK_GROUP_SIZE,
@@ -231,33 +239,15 @@ void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
 	}
 
 	size_t src_len = (size_t)req->alloc_bytes;
-	char *src = calloc(1, src_len + 1);
+	char *src = map_source(fds[0], src_len);
 	if (!src) {
-		init_resp(&resp, NPU_ERR_NOMEM);
+		init_resp(&resp, NPU_ERR_PROTO);
 		goto reply;
 	}
-	if (lseek(fds[0], 0, SEEK_SET) < 0) {
-		free(src);
-		init_resp(&resp, NPU_ERR_IO);
-		goto reply;
-	}
-	size_t off = 0;
-	while (off < src_len) {
-		ssize_t n = read(fds[0], src + off, src_len - off);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0) {
-			free(src);
-			init_resp(&resp, NPU_ERR_IO);
-			goto reply;
-		}
-		off += (size_t)n;
-	}
-
 	const char *csrc = src;
 	cl_int err = 0;
 	cl_program prog = g_cl.CreateProgramWithSource(g_cl.ctx, 1, &csrc, &src_len, &err);
-	free(src);
+	munmap(src, src_len + 1);
 	if (err != CL_OK || !prog) {
 		fprintf(stderr, "npud: clCreateProgramWithSource failed (%d)\n", err);
 		init_resp(&resp, NPU_ERR_BACKEND);
@@ -291,14 +281,15 @@ void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
 	s->cl_prog = prog;
 	s->cl_kern = kern;
 	init_resp(&resp, NPU_OK);
-	resp.payload.info.session_id = s->id;
+	resp.info.session_id = s->id;
+	resp.info.num_inputs = resp.info.num_outputs = 0;
 
 reply:
 	if (s && resp.status != NPU_OK)
 		free_session_slot(s);
 	for (size_t i = 0; i < nfds; i++)
 		close(fds[i]);
-	send_resp(cfd, &resp, NULL, 0);
+	send_resp(cfd, req->type, &resp, NULL, 0);
 }
 
 static cl_int launch_kernel(cl_kernel kern, uint32_t dim, const size_t *gsz,
@@ -373,7 +364,9 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 	}
 
 	cl_mem mems[NPU_MAX_IO] = {0};
-	void *mapped[NPU_MAX_IO] = {0};
+	uint8_t *mapped[NPU_MAX_IO] = {0};
+	size_t deltas[NPU_MAX_IO] = {0};
+	uint32_t imported = 0;
 	size_t sizes[NPU_MAX_IO] = {0};
 	uint32_t modes[NPU_MAX_IO] = {0};
 	cl_kernel kern = s->cl_kern;
@@ -386,30 +379,47 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 			goto cleanup;
 		}
 		off_t sz = lseek(fds[i], 0, SEEK_END);
-		if (sz <= 0 || (uint64_t)sz > NPU_MAX_TENSOR_BYTES) {
+		uint64_t offset = req->cl.ranges[i].offset, bytes = req->cl.ranges[i].bytes;
+		if (sz <= 0 || !bytes || bytes > NPU_MAX_TENSOR_BYTES ||
+		    offset > (uint64_t)sz || bytes > (uint64_t)sz - offset) {
 			init_resp(&resp, NPU_ERR_SIZE);
 			goto cleanup;
 		}
-		sizes[i] = (size_t)sz;
-		void *p = mmap(NULL, sizes[i], PROT_READ | PROT_WRITE, MAP_SHARED, fds[i], 0);
-		if (p == MAP_FAILED) {
-			init_resp(&resp, NPU_ERR_IO);
-			goto cleanup;
-		}
-		mapped[i] = p;
+		sizes[i] = bytes;
 		cl_mem_flags flags = (modes[i] == NPU_CL_BUF_READ) ? CL_MEM_RO :
 				     (modes[i] == NPU_CL_BUF_WRITE) ? CL_MEM_WO : CL_MEM_RW;
-		mems[i] = g_cl.CreateBuffer(g_cl.ctx, flags, sizes[i], NULL, &err);
+		/* MTK import takes a pointer to an FD. It cannot represent a slice. */
+		if (g_cl.import_fd && bytes == (uint64_t)sz && is_dmabuf(fds[i])) {
+			mems[i] = g_cl.CreateBuffer(g_cl.ctx, flags | CL_IMPORT_DMA_BUF_MTK,
+						    bytes, &fds[i], &err);
+			if (mems[i] && err == CL_OK)
+				imported++;
+			else if (mems[i]) {
+				g_cl.ReleaseMemObject(mems[i]);
+				mems[i] = NULL;
+			}
+		}
+		if (!mems[i]) {
+			deltas[i] = offset % (size_t)getpagesize();
+			void *p = mmap(NULL, deltas[i] + bytes, PROT_READ | PROT_WRITE,
+				       MAP_SHARED, fds[i], (off_t)(offset - deltas[i]));
+			if (p == MAP_FAILED) {
+				init_resp(&resp, NPU_ERR_IO);
+				goto cleanup;
+			}
+			mapped[i] = p;
+			mems[i] = g_cl.CreateBuffer(g_cl.ctx, flags, sizes[i], NULL, &err);
+		}
 		if (err != CL_OK || !mems[i]) {
 			fprintf(stderr, "npud: clCreateBuffer[%u] failed (%d)\n", i, err);
 			init_resp(&resp, NPU_ERR_BACKEND);
 			goto cleanup;
 		}
-		if (modes[i] & NPU_CL_BUF_READ) {
+		if (mapped[i] && (modes[i] & NPU_CL_BUF_READ)) {
 			uint64_t start = now_us();
 			sync_buf(fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
 			err = g_cl.EnqueueWriteBuffer(g_cl.q, mems[i], CL_BOOL_TRUE, 0, sizes[i],
-						      mapped[i], 0, NULL, NULL);
+						      mapped[i] + deltas[i], 0, NULL, NULL);
 			sync_buf(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 			profile.transfer_us += now_us() - start;
 			if (err != CL_OK) {
@@ -441,12 +451,12 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 	}
 
 	for (uint32_t i = 0; i < nbuf; i++) {
-		if (!(modes[i] & NPU_CL_BUF_WRITE))
+		if (!mapped[i] || !(modes[i] & NPU_CL_BUF_WRITE))
 			continue;
 		uint64_t start = now_us();
 		sync_buf(fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
 		err = g_cl.EnqueueReadBuffer(g_cl.q, mems[i], CL_BOOL_TRUE, 0, sizes[i],
-					     mapped[i], 0, NULL, NULL);
+					     mapped[i] + deltas[i], 0, NULL, NULL);
 		sync_buf(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 		profile.transfer_us += now_us() - start;
 		if (err != CL_OK) {
@@ -456,6 +466,8 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 		}
 	}
 	init_resp(&resp, NPU_OK);
+	if (nbuf && nbuf == imported)
+		profile.flags |= NPU_PROFILE_DIRECT;
 	resp.profile = profile;
 
 cleanup:
@@ -463,12 +475,12 @@ cleanup:
 		if (mems[i])
 			g_cl.ReleaseMemObject(mems[i]);
 		if (mapped[i])
-			munmap(mapped[i], sizes[i]);
+			munmap(mapped[i], sizes[i] + deltas[i]);
 	}
 reply:
 	for (size_t i = 0; i < nfds; i++)
 		close(fds[i]);
-	send_resp(cfd, &resp, NULL, 0);
+	send_resp(cfd, req->type, &resp, NULL, 0);
 }
 
 void mvpu_release_session(struct session_entry *s)

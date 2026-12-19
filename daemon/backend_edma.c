@@ -264,20 +264,71 @@ static int ensure_edma_loaded(void)
 	return NPU_OK;
 }
 
-static int edma_submit_2buf(void *hdr, void *desc_mem, void *desc_cb,
-			    uint32_t dnum, uint32_t dsize, struct npu_profile *profile)
-{
-	memcpy(desc_cb, desc_mem, dsize);
+/* edma_mu serializes all submissions. MDW tracks device memory and
+ * command buffers in separate registries. The former supplies the IOVA,
+ * the latter must contain exactly the active command bytes. */
+struct edma_workspace {
+	void *hdr, *mem;
+	uint32_t capacity, iova;
+	struct {
+		void *data;
+		uint32_t size;
+	} cmd[2]; /* full batch and final short batch */
+};
+static struct edma_workspace workspaces[NPU_EDMA_BAYER_TO_RGGB + 1];
 
-	uint8_t *h = (uint8_t *)hdr;
-	uint32_t desc_iova;
-	memcpy(&desc_iova, h + 0x0c, sizeof(desc_iova));
+static void release_workspace(struct edma_workspace *ws)
+{
+	if (ws->mem)
+		g_edma.mem_free(g_edma.session, ws->mem);
+	if (ws->hdr)
+		g_edma.cmdbuf_free(g_edma.session, ws->hdr);
+	for (unsigned i = 0; i < 2; i++)
+		if (ws->cmd[i].data)
+			g_edma.cmdbuf_free(g_edma.session, ws->cmd[i].data);
+	*ws = (struct edma_workspace){0};
+}
+
+static int prepare_workspace(struct edma_workspace *ws, uint32_t bytes)
+{
+	if (ws->capacity != bytes) {
+		release_workspace(ws);
+		ws->mem = g_edma.mem_alloc(g_edma.session, bytes, 0x20, 0, 2);
+		ws->hdr = g_edma.cmdbuf_alloc(g_edma.session, 0x15, 0x80);
+		if (!ws->mem || !ws->hdr)
+			return NPU_ERR_NOMEM;
+		if (!edma_iova32(g_edma.mem_get_info(g_edma.session, ws->mem, 1), bytes, &ws->iova))
+			return NPU_ERR_SIZE;
+		ws->capacity = bytes;
+	}
+	memset(ws->hdr, 0, 0x15);
+	memcpy((uint8_t *)ws->hdr + 0x0c, &ws->iova, sizeof(ws->iova));
+	return NPU_OK;
+}
+
+static int edma_submit_2buf(struct edma_workspace *ws, uint32_t dnum, uint32_t dsize,
+			    struct npu_profile *profile)
+{
+	if (!dsize || dsize > ws->capacity)
+		return -1;
+	unsigned slot = dsize != ws->capacity;
+	if (ws->cmd[slot].size != dsize) {
+		if (ws->cmd[slot].data)
+			g_edma.cmdbuf_free(g_edma.session, ws->cmd[slot].data);
+		ws->cmd[slot].data = g_edma.cmdbuf_alloc(g_edma.session, dsize, 0x80);
+		if (!ws->cmd[slot].data)
+			return -1;
+		ws->cmd[slot].size = dsize;
+	}
+	void *desc_cb = ws->cmd[slot].data;
+	memcpy(desc_cb, ws->mem, dsize);
+	uint8_t *h = ws->hdr;
 	uint32_t dnum_le = dnum;
 	memcpy(h + 0x08, &dnum_le, sizeof(dnum_le));
 	h[0x14] = 1;
 
 	if (g_edma.mem_flush)
-		g_edma.mem_flush(g_edma.session, desc_mem);
+		g_edma.mem_flush(g_edma.session, ws->mem);
 
 	void *cmd = g_edma.create_cmd(g_edma.session);
 	if (!cmd)
@@ -291,7 +342,7 @@ static int edma_submit_2buf(void *hdr, void *desc_mem, void *desc_cb,
 		g_edma.delete_cmd(g_edma.session, cmd);
 		return -1;
 	}
-	int rc = g_edma.add_cmdbuf(sub, hdr, 1);
+	int rc = g_edma.add_cmdbuf(sub, ws->hdr, 1);
 	if (rc == 0) rc = g_edma.add_cmdbuf(sub, desc_cb, 1);
 	if (rc == 0) rc = g_edma.sub_set_param(sub, 0, 0x55);
 	if (rc == 0) rc = g_edma.cmd_build(cmd);
@@ -302,7 +353,7 @@ static int edma_submit_2buf(void *hdr, void *desc_mem, void *desc_cb,
 	}
 	if (rc != 0)
 		fprintf(stderr, "npud: EDMA submit failed rc=%d (dnum=%u dsize=%u iova=0x%x)\n",
-			rc, dnum, dsize, desc_iova);
+			rc, dnum, dsize, ws->iova);
 	g_edma.delete_cmd(g_edma.session, cmd);
 	return rc;
 }
@@ -385,7 +436,7 @@ static int validate_layout(struct npu_edma_desc *d, uint64_t src_size, uint64_t 
 enum { COPY_CHUNK = 32768, COPY_BATCH = 128, DATA_DESC_BYTES = 64 };
 
 static int copy_rows(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
-		     void *hdr, void *desc_buf, void *desc_cb, struct npu_profile *profile)
+		     struct edma_workspace *ws, struct npu_profile *profile)
 {
 	uint32_t bytes = d->width * d->bpp, rows = d->height;
 	if (d->src_stride == bytes && d->dst_stride == bytes) {
@@ -403,13 +454,13 @@ static int copy_rows(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
 			g->in_buf_addr = src + y * d->src_stride + x;
 			g->out_buf_addr = dst + y * d->dst_stride + x;
 			g->size_y = len;
-			uint8_t *desc = (uint8_t *)desc_buf + count * DATA_DESC_BYTES;
-			if (g_edma.fill_data(&info, desc, desc_buf) != 0)
+			uint8_t *desc = (uint8_t *)ws->mem + count * DATA_DESC_BYTES;
+			if (g_edma.fill_data(&info, desc, ws->mem) != 0)
 				return -1;
 			count++;
 			x += len;
 			if (count == COPY_BATCH || (x == bytes && y + 1 == rows)) {
-				if (edma_submit_2buf(hdr, desc_buf, desc_cb, count,
+				if (edma_submit_2buf(ws, count,
 						     count * DATA_DESC_BYTES, profile) != 0)
 					return -1;
 				count = 0;
@@ -426,7 +477,7 @@ static int copy_rows(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
 enum { ROT_TILE = 64, ROT_BYTES = 320, ROT_BATCH = 32 };
 
 static int rotate_tiles(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
-			void *hdr, void *desc_buf, void *desc_cb, struct npu_profile *profile)
+			struct edma_workspace *ws, struct npu_profile *profile)
 {
 	uint32_t count = 0;
 	for (uint32_t y = 0; y < d->height; y += ROT_TILE) {
@@ -446,12 +497,12 @@ static int rotate_tiles(const struct npu_edma_desc *d, uint32_t src, uint32_t ds
 			}
 			uint32_t from = src + y * d->src_stride + x * d->bpp;
 			uint32_t to = dst + dy * d->dst_stride + dx * d->bpp;
-			void *tile = (uint8_t *)desc_buf + count * ROT_BYTES;
+			void *tile = (uint8_t *)ws->mem + count * ROT_BYTES;
 			g_edma.rotate_tile(d->rotation / 90, 0, 0, from, to, d->src_stride,
 					   d->dst_stride, d->bpp, w, h, tile);
 			count++;
 			if (count == ROT_BATCH || (x + w == d->width && y + h == d->height)) {
-				if (edma_submit_2buf(hdr, desc_buf, desc_cb, 2 * count, count * ROT_BYTES, profile))
+				if (edma_submit_2buf(ws, 2 * count, count * ROT_BYTES, profile))
 					return -1;
 				count = 0;
 			}
@@ -466,10 +517,10 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, 
 	struct npu_edma_desc d = req->edma;
 	struct npu_profile profile = {
 		.queue_us = queue_us,
-		.flags = NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER,
+		.flags = NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER | NPU_PROFILE_DIRECT,
 	};
 	void *src_host = NULL, *dst_host = NULL;
-	void *hdr = NULL, *desc_buf = NULL, *desc_cb = NULL;
+	struct edma_workspace *ws = NULL;
 
 	if (nfds != 2) {
 		init_resp(&resp, NPU_ERR_FDS);
@@ -579,29 +630,17 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, 
 		goto done;
 	}
 
-	desc_buf = g_edma.mem_alloc(g_edma.session, dsize, 0x20, 0, 2);
-	desc_cb  = g_edma.cmdbuf_alloc(g_edma.session, dsize, 0x80);
-	hdr      = g_edma.cmdbuf_alloc(g_edma.session, 0x15, 0x80);
-	if (!desc_buf || !desc_cb || !hdr) {
-		init_resp(&resp, NPU_ERR_NOMEM);
+	ws = &workspaces[d.op];
+	rc = prepare_workspace(ws, dsize);
+	if (rc) {
+		init_resp(&resp, rc);
 		goto done;
 	}
-
-	/* All batches use this same allocation. Validate the entire descriptor
-	 * buffer before submitting any part of the operation. */
-	uint32_t desc_iova;
-	if (!edma_iova32(g_edma.mem_get_info(g_edma.session, desc_buf, 1), dsize, &desc_iova)) {
-		init_resp(&resp, NPU_ERR_SIZE);
-		goto done;
-	}
-	memset(hdr, 0, 0x15);
-	memcpy((uint8_t *)hdr + 0x0c, &desc_iova, sizeof(desc_iova));
-
 	if (d.op == NPU_EDMA_COPY || d.op == NPU_EDMA_ROTATE) {
 		if (d.op == NPU_EDMA_COPY)
-			rc = copy_rows(&d, src_iova, dst_iova, hdr, desc_buf, desc_cb, &profile);
+			rc = copy_rows(&d, src_iova, dst_iova, ws, &profile);
 		else
-			rc = rotate_tiles(&d, src_iova, dst_iova, hdr, desc_buf, desc_cb, &profile);
+			rc = rotate_tiles(&d, src_iova, dst_iova, ws, &profile);
 		init_resp(&resp, rc ? NPU_ERR_BACKEND : NPU_OK);
 		resp.profile = profile;
 		goto done;
@@ -609,10 +648,10 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, 
 	int frc = -1;
 	switch (d.op) {
 	case NPU_EDMA_PAD:
-		frc = (g_edma.fill_pad(&t, desc_buf, desc_buf) == 0) ? 0 : -1;
+		frc = (g_edma.fill_pad(&t, ws->mem, ws->mem) == 0) ? 0 : -1;
 		break;
 	case NPU_EDMA_BAYER_TO_RGGB:
-		frc = (g_edma.fill_bayer(&t, desc_buf, desc_buf) == 0) ? 0 : -1;
+		frc = (g_edma.fill_bayer(&t, ws->mem, ws->mem) == 0) ? 0 : -1;
 		break;
 	}
 	if (frc != 0) {
@@ -622,28 +661,27 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, 
 		goto done;
 	}
 
-	int result = edma_submit_2buf(hdr, desc_buf, desc_cb, dnum, dsize, &profile);
+	int result = edma_submit_2buf(ws, dnum, dsize, &profile);
 	init_resp(&resp, result ? NPU_ERR_BACKEND : NPU_OK);
 	resp.profile = profile;
 
 done:
-	if (desc_buf && g_edma.mem_free)
-		g_edma.mem_free(g_edma.session, desc_buf);
-	if (desc_cb && g_edma.cmdbuf_free)
-		g_edma.cmdbuf_free(g_edma.session, desc_cb);
-	if (hdr && g_edma.cmdbuf_free)
-		g_edma.cmdbuf_free(g_edma.session, hdr);
+	/* Do not retain oversized scratch allocations or a failed submission. */
+	if (ws && (resp.status != NPU_OK || ws->capacity > 65536))
+		release_workspace(ws);
 	if (src_host && g_edma.mem_unimport)
 		g_edma.mem_unimport(g_edma.session, src_host);
 	if (dst_host && g_edma.mem_unimport)
 		g_edma.mem_unimport(g_edma.session, dst_host);
 	for (size_t i = 0; i < nfds; i++)
 		close(fds[i]);
-	send_resp(cfd, &resp, NULL, 0);
+	send_resp(cfd, req->type, &resp, NULL, 0);
 }
 
 void edma_release_all(void)
 {
+	for (unsigned i = 0; i < sizeof(workspaces) / sizeof(workspaces[0]); ++i)
+		release_workspace(&workspaces[i]);
 	if (g_edma.session && g_edma.session_delete)
 		g_edma.session_delete(g_edma.session);
 	if (g_edma.edma_so)

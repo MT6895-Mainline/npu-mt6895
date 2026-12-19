@@ -2,6 +2,7 @@
 """Exercise the public client, SCM_RIGHTS transport and npud together on Linux."""
 import ctypes as c
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -127,17 +128,20 @@ def check_options(path, ctx, model):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as raw:
         raw.connect(path)
         raw.settimeout(2)
-        assert struct.unpack('=IIi', raw.recv(12)) == (0x524e5055, 5, 0)
+        assert struct.unpack('=IIi', raw.recv(12)) == (0x524e5055, 6, 0)
 
         def reject(length, options, *extra_fds, expected=-1):
-            head = struct.pack('=IIIIQQII', 0x524e5055, 5, 8, 0, 0, length, 0, 0)
+            head = struct.pack('=IIIIQQII', 0x524e5055, 6, 8, 0, 0, length, 0, 0)
             req = head + bytes(options)
             rights = struct.pack(f'={1 + len(extra_fds)}i', model, *extra_fds)
             raw.sendmsg([req], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
-            assert struct.unpack_from('=IIi', raw.recv(4096)) == (0x524e5055, 5, expected)
+            assert struct.unpack_from('=IIi', raw.recv(4096)) == (0x524e5055, 6, expected)
 
         for opts in [*invalid, Options(priority=90)]:
             reject(c.sizeof(opts), opts)
+        reject(296, bytes(295))
+        reject(296, bytes(297))
+        reject(0, Options())
         reject(295, Options(priority=1))
         reject(297, Options(priority=1))
         reject(296, Options(priority=1), model, expected=-4)
@@ -203,11 +207,14 @@ def exercise(path, daemon, pool, forced, workers):
     assert a and b
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as legacy:
         legacy.connect(path)
-        assert struct.unpack('=IIi', legacy.recv(12)) == (0x524e5055, 5, 0)
-        for version, length in [(1, 104), (2, 104), (2, 336), (3, 336), (4, 336), (5, 335)]:
+        assert struct.unpack('=IIi', legacy.recv(12)) == (0x524e5055, 6, 0)
+        for version, length in [(1, 104), (2, 104), (2, 336), (3, 336), (4, 336), (5, 336), (6, 39), (6, 41), (6, 353)]:
             req = struct.pack('=III', 0x524e5055, version, 7)
             legacy.sendall(req.ljust(length, b'\0'))
-            assert struct.unpack_from('=IIi', legacy.recv(4096)) == (0x524e5055, 5, -1)
+            reply = legacy.recv(4096)
+            assert len(reply) == 16 and struct.unpack_from('=IIi', reply) == (0x524e5055, 6, -1)
+        legacy.sendall(struct.pack('=III', 0x524e5055, 6, 7).ljust(40, b'\0'))
+        assert len(legacy.recv(4096)) == 120
 
     model = temp_fd('test-model')
     os.write(model, b'mock dla model')
@@ -218,7 +225,7 @@ def exercise(path, daemon, pool, forced, workers):
     assert daemon.stdout.read(1) == b'C'
     caps = Caps()
     assert pool.submit(get_caps, b, c.byref(caps)).result(timeout=2) == 0
-    assert caps.proto_version == 5 and caps.max_io == 16
+    assert caps.proto_version == 6 and caps.max_io == 16
     assert (caps.max_models, caps.max_sessions, caps.max_jobs, caps.max_workers) == (64, 64, 64, workers)
     assert caps.backends & 1 and caps.dla.flags & 0xe0 == 0xe0
     assert not caps.dla.options & 128 and caps.dla.options & 64 and caps.dla.metadata == 0x70
@@ -249,6 +256,29 @@ def exercise(path, daemon, pool, forced, workers):
     peer = pool.submit(open_fd, b, model, 0, opts).result(timeout=2)
     assert first and second and peer and os.lseek(model, 0, os.SEEK_CUR) == offset
     assert last_error(a) == 0
+    if hasattr(os, 'memfd_create'):
+        for immutable in (True, False):
+            source = os.memfd_create("sealed-test", os.MFD_ALLOW_SEALING)
+            os.write(source, b'S immutable model' if immutable else b'W writable model')
+            seals = fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+            fcntl.fcntl(source, fcntl.F_ADD_SEALS, seals | (fcntl.F_SEAL_WRITE if immutable else 0))
+            daemon.stdin.write(b'C')
+            live = open_fd(a, source, 0, opts)
+            assert live and daemon.stdout.read(1) == b'C'
+            shared = pool.submit(open_fd, b, source, 0, opts).result(timeout=2)
+            assert shared and os.lseek(source, 0, os.SEEK_CUR) == os.fstat(source).st_size
+            os.close(source)
+            close(live)
+            check_path(b, shared, COPY if forced else UNKNOWN)
+            close(shared)
+    # Matching format, size and options still require identical contents.
+    different = temp_fd("other-content")
+    os.write(different, b'x' * os.fstat(model).st_size)
+    daemon.stdin.write(b'C')
+    other_session = open_fd(b, different, 0, opts)
+    assert other_session and daemon.stdout.read(1) == b'C'
+    close(other_session)
+    os.close(different)
     # Two NO_CACHE opens must each create a fresh instance even while both live.
     private = []
     for _ in range(2):
@@ -333,7 +363,7 @@ def exercise(path, daemon, pool, forced, workers):
         assert wait(independent, parallel, 2000, None) == 0
     close(independent)
     print(f'PASS: {workers} inference worker(s), shared model serialization')
-    assert profile.flags == 7 and profile.execution > 0
+    assert profile.flags == (7 if forced else 15) and profile.execution > 0
     assert os.read(ready.value, 8) == struct.pack('=Q', 1)
     os.close(ready.value)
     assert cancel(first, job) == -2

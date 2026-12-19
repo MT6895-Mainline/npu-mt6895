@@ -33,11 +33,13 @@ static void checkpoint(char event)
 int NeuronRuntimeV2_create(const char *path, size_t count, void **rt, size_t flags)
 {
 	int fd = open(path, O_RDONLY | O_CLOEXEC);
-	if (fd < 0 || fcntl(fd, F_GET_SEALS) !=
-	    (F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL))
-		abort();
 	struct mock_runtime *m = calloc(1, sizeof(*m));
-	if (!m || read(fd, &m->tag, 1) != 1)
+	if (fd < 0 || !m || read(fd, &m->tag, 1) != 1)
+		abort();
+	/* The sealed fixture intentionally omits F_SEAL_SEAL so it can be
+	 * distinguished from a fresh daemon snapshot. */
+	int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK;
+	if (fcntl(fd, F_GET_SEALS) != (m->tag == 'S' ? seals : seals | F_SEAL_SEAL))
 		abort();
 	close(fd);
 	(void)count;

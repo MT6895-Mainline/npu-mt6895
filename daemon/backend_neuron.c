@@ -323,6 +323,8 @@ int neuron_run_model(struct model_entry *m, const int *fds, size_t nfds,
 			sync_buf(fds[m->num_inputs + i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 		profile->transfer_us += now_us() - start;
 	}
+	if (rc == 0 && used > 0)
+		profile->flags |= NPU_PROFILE_DIRECT;
 	if (rc == 0 && mode == -1) {
 		atomic_store(&m->dmabuf_mode, used);
 		fprintf(stderr, "npud: NeuronRuntimeV2 DMA-BUF path: %s\n",

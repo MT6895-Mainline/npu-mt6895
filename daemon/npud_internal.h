@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/stat.h>
 
 #include "npu_proto.h"
 #include "scheduler.h"
@@ -41,7 +42,9 @@ struct model_entry {
 	bool     is_graph;
 	bool     loading; /* protected by g_models_mu until the instance is published */
 	bool     retiring;
-	int      model_fd; /* sealed model snapshot for file-backed sessions */
+	int      model_fd; /* immutable model retained for the instance lifetime */
+	dev_t    source_dev;
+	ino_t    source_ino;
 	_Atomic int dmabuf_mode;
 	char    *graph_json;
 	uint32_t active_sessions;
@@ -51,6 +54,7 @@ struct model_entry {
 	struct npu_open_opts opts;
 	struct npu_option_status options;
 	void    *rt;
+	void    *tfl_delegate; /* only for a fully delegated static graph */
 	uint32_t num_inputs;
 	uint32_t num_outputs;
 	struct npu_tensor_desc inputs[NPU_MAX_IO];
@@ -105,6 +109,9 @@ int begin_options(struct npu_option_status *status, const struct npu_open_opts *
 int finish_options(struct npu_option_status *status, const struct npu_open_opts *opts);
 
 void *must_sym(void *so, const char *name);
+char *map_source(int fd, size_t len);
+bool is_dmabuf(int fd);
+bool vendor_build(const void *symbol, const uint8_t build_id[16]);
 int alloc_dmabuf(size_t bytes);
 void close_dmabuf_heap(void);
 void sync_buf(int fd, uint64_t flags);
@@ -113,7 +120,7 @@ int map_dmabuf_tensors(const struct model_entry *m, const int *fds, size_t nfds,
 void unmap_dmabuf_tensors(size_t nfds, void **mapped, const size_t *map_len);
 
 void init_resp(struct npu_resp *resp, int32_t status);
-int send_resp(int cfd, const struct npu_resp *resp, const int *fds, size_t nfds);
+int send_resp(int cfd, uint32_t type, struct npu_resp *resp, const int *fds, size_t nfds);
 int recv_req(int cfd, struct npu_req *req, int *fds, size_t *nfds);
 void fill_info(struct npu_resp_info *out, const struct session_entry *s,
 	       const struct model_entry *m);
@@ -121,6 +128,9 @@ void fill_info(struct npu_resp_info *out, const struct session_entry *s,
 struct session_entry *find_session(int cidx, uint64_t sid);
 struct session_entry *alloc_session_slot(int cidx);
 void free_session_slot(struct session_entry *s);
+enum file_match { FILE_MISS, FILE_CANDIDATE, FILE_SHARED };
+enum file_match probe_file_model(struct session_entry *s, const struct stat *st,
+				 bool immutable, bool tflite, const struct npu_open_opts *opts);
 /* On a miss the caller owns *pending until publish_model(). */
 int reserve_model(struct session_entry *s, bool tflite, char *json, uint64_t bytes,
 		  uint64_t hash, const struct npu_open_opts *opts, struct model_entry **pending);
@@ -138,6 +148,10 @@ int neuron_run_model(struct model_entry *m, const int *fds, size_t nfds,
 void neuron_release_model(struct model_entry *m);
 
 /* Backend: Neuron TFLite (.tflite) */
+bool tflite_init_import(void *so);
+void *tflite_find_delegate(const struct model_entry *m);
+bool tflite_invoke_imported(struct model_entry *m, const int *fds, size_t nfds,
+			    int (*invoke)(void *), struct npu_profile *profile, int *rc);
 void tflite_read_quantization(struct model_entry *m, uint32_t ni, uint32_t no);
 bool tflite_has_suffix(const char *path);
 bool tflite_has_adapter(void);

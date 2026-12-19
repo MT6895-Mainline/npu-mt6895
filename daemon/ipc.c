@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-heap.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/vfs.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -35,6 +37,74 @@ void *must_sym(void *so, const char *name)
 	if (!fn)
 		fprintf(stderr, "npud: missing %s (%s)\n", name, dlerror());
 	return fn;
+}
+
+/* Vendor extensions depend on the precise arm64 library ABI. Match the
+ * in-memory GNU build ID, even if the file on disk was replaced. */
+bool vendor_build(const void *symbol, const uint8_t build_id[16])
+{
+	Dl_info info;
+	if (!symbol || !dladdr(symbol, &info) || !info.dli_fbase)
+		return false;
+	const uint8_t *base = info.dli_fbase;
+	const ElfW(Ehdr) *eh = (const void *)base;
+	if (eh->e_machine != EM_AARCH64 || eh->e_phentsize != sizeof(ElfW(Phdr)))
+		return false;
+	const ElfW(Phdr) *ph = (const void *)(base + eh->e_phoff);
+	for (size_t i = 0; i < eh->e_phnum; ++i) {
+		if (ph[i].p_type != PT_NOTE)
+			continue;
+		/* A file note need not have a readable mapping. */
+		bool mapped = false;
+		for (size_t j = 0; j < eh->e_phnum; ++j) {
+			if (ph[j].p_type == PT_LOAD && (ph[j].p_flags & PF_R) &&
+			    ph[i].p_vaddr >= ph[j].p_vaddr && ph[i].p_filesz <= ph[j].p_filesz &&
+			    ph[i].p_vaddr - ph[j].p_vaddr <= ph[j].p_filesz - ph[i].p_filesz)
+				mapped = true;
+		}
+		if (!mapped)
+			continue;
+		const uint8_t *p = base + ph[i].p_vaddr;
+		size_t left = ph[i].p_filesz;
+		while (left >= sizeof(ElfW(Nhdr))) {
+			ElfW(Nhdr) note;
+			memcpy(&note, p, sizeof(note));
+			size_t bytes = sizeof(note) + ((note.n_namesz + 3UL) & ~3UL) +
+				       ((note.n_descsz + 3UL) & ~3UL);
+			if (left < bytes)
+				break;
+			if (note.n_type == NT_GNU_BUILD_ID && note.n_namesz == 4 &&
+			    note.n_descsz == 16 && !memcmp(p + sizeof(note), "GNU", 4))
+				return !memcmp(p + sizeof(note) + 4, build_id, 16);
+			left -= bytes;
+			p += bytes;
+		}
+	}
+	return false;
+}
+
+char *map_source(int fd, size_t len)
+{
+	struct stat st;
+	int seals = fcntl(fd, F_GET_SEALS);
+	if (seals < 0 || (seals & NPU_IMMUTABLE_SEALS) != NPU_IMMUTABLE_SEALS ||
+	    fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size != (off_t)len + 1)
+		return NULL;
+	char *data = mmap(NULL, len + 1, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (data == MAP_FAILED)
+		return NULL;
+	if (data[len]) {
+		munmap(data, len + 1);
+		return NULL;
+	}
+	return data;
+}
+
+bool is_dmabuf(int fd)
+{
+	struct statfs fs;
+	/* DMA_BUF_MAGIC from linux/magic.h is missing in older NDKs. */
+	return fstatfs(fd, &fs) == 0 && fs.f_type == 0x444d4142;
 }
 
 int alloc_dmabuf(size_t bytes)
@@ -105,15 +175,19 @@ void unmap_dmabuf_tensors(size_t nfds, void **mapped, const size_t *map_len)
 
 void init_resp(struct npu_resp *resp, int32_t status)
 {
-	memset(resp, 0, sizeof(*resp));
+	memset(resp, 0, NPU_RESP_HEADER);
 	resp->magic = NPU_PROTO_MAGIC;
 	resp->version = NPU_PROTO_VERSION;
 	resp->status = status;
 }
 
-int send_resp(int cfd, const struct npu_resp *resp, const int *fds, size_t nfds)
+int send_resp(int cfd, uint32_t type, struct npu_resp *resp, const int *fds, size_t nfds)
 {
-	struct iovec iov = { .iov_base = (void *)resp, .iov_len = sizeof(*resp) };
+	resp->type = type;
+	size_t len = npu_resp_bytes(resp, sizeof(*resp));
+	if (!len)
+		return -1;
+	struct iovec iov = { .iov_base = resp, .iov_len = len };
 	struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1 };
 	char cbuf[CMSG_SPACE(sizeof(int) * 4)];
 
@@ -133,7 +207,7 @@ int send_resp(int cfd, const struct npu_resp *resp, const int *fds, size_t nfds)
 	do {
 		n = sendmsg(cfd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
 	} while (n < 0 && errno == EINTR);
-	if (n == (ssize_t)sizeof(*resp))
+	if (n == (ssize_t)len)
 		return 0;
 	/* A lost reply would desynchronize the connection. Never block a backend
 	 * on a client that stopped reading its replies. */
@@ -175,7 +249,8 @@ int recv_req(int cfd, struct npu_req *req, int *fds, size_t *nfds)
 	}
 	*nfds = got_fds;
 
-	if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) || n != (ssize_t)sizeof(*req)) {
+	if ((msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+	    (size_t)n < NPU_REQ_HEADER || (size_t)n != npu_req_bytes(req)) {
 		for (size_t i = 0; i < got_fds; i++)
 			close(fds[i]);
 		*nfds = 0;
@@ -237,7 +312,6 @@ int finish_options(struct npu_option_status *status, const struct npu_open_opts 
 void fill_info(struct npu_resp_info *out, const struct session_entry *s,
 	       const struct model_entry *m)
 {
-	memset(out, 0, sizeof(*out));
 	out->session_id = s->id;
 	out->num_inputs = m->num_inputs;
 	out->num_outputs = m->num_outputs;
@@ -250,17 +324,15 @@ void fill_info(struct npu_resp_info *out, const struct session_entry *s,
 	npu_encode_opts(&out->effective, &m->options.effective);
 	if (m->is_graph) {
 		out->dmabuf_mode = NPU_DMABUF_DIRECT;
-	} else if (m->is_tflite) {
-		out->dmabuf_mode = NPU_DMABUF_COPY;
 	} else {
 		int mode = m->dmabuf_mode;
 		out->dmabuf_mode = mode < 0 ? NPU_DMABUF_UNKNOWN :
 				   mode == 0 ? NPU_DMABUF_COPY : NPU_DMABUF_DIRECT;
 	}
 	for (uint32_t i = 0; i < m->num_inputs; i++)
-		out->inputs[i] = m->inputs[i];
+		out->tensors[i] = m->inputs[i];
 	for (uint32_t i = 0; i < m->num_outputs; i++)
-		out->outputs[i] = m->outputs[i];
+		out->tensors[m->num_inputs + i] = m->outputs[i];
 }
 
 /* Only the owning connection thread ever uses or releases a session. The lock
@@ -308,6 +380,36 @@ void free_session_slot(struct session_entry *s)
 	pthread_mutex_lock(&sessions_mu);
 	s->in_use = false;
 	pthread_mutex_unlock(&sessions_mu);
+}
+
+/* Only an immutable FD with a pinned inode can bypass content lookup.
+ * A size/format/options match alone is a hint to hash before copying. */
+enum file_match probe_file_model(struct session_entry *s, const struct stat *st,
+				 bool immutable, bool tflite, const struct npu_open_opts *opts)
+{
+	const struct npu_open_opts defaults = {0};
+	if (!opts)
+		opts = &defaults;
+	if (opts->flags & NPU_OPT_NO_CACHE)
+		return FILE_MISS;
+	enum file_match match = FILE_MISS;
+	pthread_mutex_lock(&g_models_mu);
+	for (size_t i = 0; i < MAX_MODEL_INSTANCES; i++) {
+		struct model_entry *m = &g_models[i];
+		if (m->retiring || (!m->loading && !m->rt) || m->is_graph || m->is_tflite != tflite ||
+		    m->content_bytes != (uint64_t)st->st_size || memcmp(&m->opts, opts, sizeof(*opts)))
+			continue;
+		match = FILE_CANDIDATE;
+		if (!immutable || !st->st_ino || m->loading ||
+		    m->source_dev != st->st_dev || m->source_ino != st->st_ino)
+			continue;
+		m->active_sessions++;
+		s->model_idx = i;
+		match = FILE_SHARED;
+		break;
+	}
+	pthread_mutex_unlock(&g_models_mu);
+	return match;
 }
 
 /* Only the immutable key is visible while a loader builds the instance.
@@ -408,7 +510,8 @@ void put_model(size_t midx, bool job)
 		neuron_release_model(m);
 	if (m->model_fd >= 0)
 		close(m->model_fd);
-	free(m->graph_json);
+	if (m->graph_json)
+		munmap(m->graph_json, m->content_bytes + 1);
 
 	pthread_mutex_lock(&g_models_mu);
 	memset(m, 0, sizeof(*m));

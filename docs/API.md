@@ -75,11 +75,15 @@ The K50 DLA library provides separate logical and padded sizes. It exposes an in
 
 | `info.dmabuf_mode` | Meaning |
 | --- | --- |
-| `NPU_DMABUF_UNKNOWN` | The DLA runtime has yet to probe FD support. Query again after the first successful inference. |
-| `NPU_DMABUF_DIRECT` | DLA or Graph passes the FD to the runtime. |
-| `NPU_DMABUF_COPY` | TFLite or DLA uses CPU-mapped buffers. DLA also selects this path with `--no-dmabuf-fd`. |
+| `NPU_DMABUF_UNKNOWN` | A DLA or TFLite model has yet to try FD import. Query again after the first successful inference. |
+| `NPU_DMABUF_DIRECT` | DLA, TFLite or Graph passes all I/O FDs to the runtime. |
+| `NPU_DMABUF_COPY` | TFLite or DLA uses CPU-mapped buffers. |
 
-Each DLA model instance records its first successful path. Sessions sharing that instance see the same path. A fallback on one instance leaves other instances free to probe direct access. `NPU_CAP_DMABUF_DIRECT` reports whether an available backend can try direct access. Graph can still use direct access when DLA uses the copy path.
+`NPU_CAP_DMABUF_DIRECT` means a backend can attempt FD import. Check `profile.flags & NPU_PROFILE_DIRECT` for the actual path of a particular call. All I/O arguments must use the FD path for this bit to be set. The bit describes the runtime boundary. Vendor libraries can still perform internal transfers.
+
+DLA records the first successful path per instance. TFLite reports the most recent successful path and checks each new set of buffers. All sessions sharing the instance see the same value. The K50 Neuron delegate can import distinct DMA-BUFs for static FP32 and UINT8 I/O when a single delegated partition handles the entire model. Other cases use the interpreter copy path, including CPU execution, partial delegation and aliased buffers. An import failure falls back before invocation. A failed invocation returns an error without retrying inference.
+
+The TFLite and MVPU extensions require a matching vendor library build ID. Unknown builds use the copy path. Use `npud --no-dmabuf-fd` to force the copy path for DLA, TFLite and MVPU. Graph and EDMA always import FDs.
 
 ### `struct npu_open_opts`
 
@@ -125,7 +129,11 @@ if (!s)
 
 The scheduler treats default priority as medium. Backends translate API priorities to vendor QoS values internally. Passing 90, 100 or 110 to the API returns `NPU_ERR_PROTO`.
 
-File models can be up to `NPU_MAX_MODEL_BYTES` (256 MiB). Sessions with matching content, format and options can share a live instance across connections. The daemon hashes the supplied FD without moving its offset, then creates a sealed in-memory snapshot only on a cache miss. Same-key opens wait for publication. Different models may compile concurrently. The last session and outstanding job release the instance and its snapshot. The caller retains ownership of the original FD.
+File models can be up to `NPU_MAX_MODEL_BYTES` (256 MiB). Sessions with matching content, format and options can share a live instance across connections. The caller owns the original FD and its file position stays unchanged. The instance retains its immutable file until the last session and job release it.
+
+- For `npu_open_fd` with a memfd sealed against writes, growth and shrinkage (`F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK`), the daemon retains the received FD directly. Reopening the same live inode with matching options skips the content scan.
+- For ordinary files the daemon reads directly into a private snapshot and seals it. If a live model has matching size, format and options, the daemon first checks the content hash to avoid creating another snapshot on a hit. A miss in that case also verifies the snapshot against the lookup hash.
+- The client places JSON graphs and OpenCL source in sealed memfds. The daemon maps the source read-only for parsing or compilation.
 
 ## DMA-BUF & Inference (Sync + Async)
 
@@ -186,14 +194,14 @@ Cancel from the submitting session. A successful `npu_cancel` prevents the queue
 
 ### Profiling
 
-Pass a `struct npu_profile *` to `npu_run`, `npu_wait`, `npu_cl_run` or `npu_edma_run`, or NULL to discard timing. Read the profile only on success. These are daemon-side monotonic wall times in microseconds. Check `profile.flags` for the corresponding `NPU_PROFILE_QUEUE`, `NPU_PROFILE_TRANSFER` and `NPU_PROFILE_EXEC` bits. A valid zero can indicate direct access or a sub-microsecond interval.
+Pass a `struct npu_profile *` to `npu_run`, `npu_wait`, `npu_cl_run` or `npu_edma_run`, or NULL to discard timing. Read the profile only on success. These are daemon-side monotonic wall times in microseconds. Check `profile.flags` for the corresponding `NPU_PROFILE_QUEUE`, `NPU_PROFILE_TRANSFER` and `NPU_PROFILE_EXEC` bits. A valid zero can indicate direct access or a sub-microsecond interval. Use `NPU_PROFILE_DIRECT` to distinguish FD import from a fast copy.
 
 | Backend | `queue_us` | `transfer_us` | `exec_us` |
 | --- | --- | --- | --- |
 | DLA | Scheduler wait | CPU synchronization on the fallback path | All vendor run attempts, including initial probing |
-| TFLite | Scheduler wait | Input and output copies with CPU synchronization | Invoke |
+| TFLite | Scheduler wait | Zero for direct import, otherwise input and output copies with CPU synchronization | Invoke |
 | Graph | Scheduler wait | Zero for FD binding | Compute |
-| MVPU | Backend lock wait | Blocking uploads and readbacks with synchronization | Enqueue through finish for the entire launch or batch |
+| MVPU | Backend lock wait | Blocking uploads and readbacks for staged arguments | Enqueue through finish for the entire launch or batch |
 | EDMA | Backend lock wait | Zero for direct imports | Sum of device command runs, including the requested copy or transform |
 
 Socket I/O, model loading, memory mapping, argument binding, command construction and batch finalization are outside these three intervals. Measure end-to-end latency at the caller when those costs matter. A wait timeout preserves the job for a later wait.

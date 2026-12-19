@@ -309,8 +309,8 @@ int main(int argc, char **argv)
 		fprintf(stderr, "inference failed: %s\n", npu_strerror(err));
 		goto free_fds;
 	}
-	printf("Inference queue=%" PRIu64 " us transfer=%" PRIu64 " us exec=%" PRIu64 " us\n",
-	       profile.queue_us, profile.transfer_us, profile.exec_us);
+	printf("Inference queue=%" PRIu64 " us transfer=%" PRIu64 " us exec=%" PRIu64 " us direct=%d\n",
+	       profile.queue_us, profile.transfer_us, profile.exec_us, !!(profile.flags & NPU_PROFILE_DIRECT));
 
 	for (uint32_t i = 0; i < info.num_outputs; i++) {
 		size_t sz = (size_t)info.outputs[i].bytes;

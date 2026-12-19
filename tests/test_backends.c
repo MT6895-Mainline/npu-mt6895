@@ -80,7 +80,7 @@ static int test_image(npu_ctx *ctx, struct npu_edma_desc d)
 		goto done;
 	struct npu_profile profile;
 	int status = npu_edma_run(ctx, src.fd, dst.fd, &d, &profile);
-	if (!status && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER))
+	if (!status && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER | NPU_PROFILE_DIRECT))
 		status = NPU_ERR_PROTO;
 	if (status != NPU_OK) {
 		fprintf(stderr, "EDMA returned %s\n", npu_strerror(status));
@@ -289,7 +289,7 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 	} else {
 		status = npu_run(s, fds, n, fds + n, 1, &profile);
 	}
-	if (!status && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER))
+	if (!status && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER | NPU_PROFILE_DIRECT))
 		status = NPU_ERR_PROTO;
 	if (status != NPU_OK) {
 		fprintf(stderr, "Graph %s run failed (%d)\n", op, status);
