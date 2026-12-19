@@ -9,8 +9,16 @@ All vendor libraries are lazy-loaded inside `npud` (Android bionic) and mounted 
 | Backend | Vendor library | Client API | Notes |
 | --- | --- | --- | --- |
 | `.dla` models | `libneuron_runtime.5.so` | `npu_open` / `npu_run` | Zero-copy `buffer=NULL, fd>=0` (auto-fallback to `mmap` + sync if rejected) |
+| `.tflite` models | `libtflite_mtk.so` | `npu_open` / `npu_run` | `ANeuroPilotTFLite` C API on Neuron/MDLA (no `ncc-tflite` needed); reports `rank`/`dims`/`dtype` |
 | Camera NR stream | `libneuron_adapter_mgvi.so` | `npu_stream_open` / `npu_stream_run` | Built-in `rubens-preview-nr` (1664×1804, persistent DMA-BUFs, `boost=100`) |
 | MVPU OpenCL 1.2 | `libmvpu_runtime.so` | `npu_cl_build` / `npu_cl_run` | Non-secure OpenCL path (`memfd` source, up to 8 scalar args); disable via `--disable-mvpu` |
+
+## Layout
+
+- `daemon/npud.c`: CLI args, socket loop, request dispatch
+- `daemon/ipc.c`: `SOCK_SEQPACKET` + `SCM_RIGHTS`, DMA-BUF helpers, manifest & session registry
+- `daemon/backend_{neuron,tflite,adapter,mvpu}.c`: lazy-loaded vendor backends
+- `daemon/apuware_stub.c`: minimal `libapuwareutils_v2.mtk.so` shim for `.tflite` outside Android (returns empty HW config and no-op perf-lock hooks)
 
 ## Build
 
@@ -24,7 +32,7 @@ make BUILD_DIR="$(mktemp -d /tmp/npu-mt6895.XXXXXXXX)" all
 ./build.sh npu-mt6895
 ```
 
-Outputs: `npud`, `libnpu-mt6895.so` (`.a`), `npu-cli`, `test-npu`.
+Outputs: `npud`, `libapuwareutils_v2.mtk.so`, `libnpu-mt6895.so` (`.a`), `npu-cli`, `test-npu`.
 
 ## Usage
 
@@ -72,7 +80,7 @@ Maps trusted model IDs to absolute paths inside the bionic root (clients cannot 
 camera-sample /vendor/etc/camera/quantize_mtk_0.00246_1800-360620_singleinput_bs1_1285.dla
 ```
 
-`run-npud` checks `$NPU_MODELS_CONF`, then `/etc/npu-mt6895/models.conf`, then `/mnt/sysmod/glue/npu-mt6895/models.conf`, and automatically bind-mounts every `/vendor/<dir>/` referenced in the file read-only.
+`run-npud` checks `$NPU_MODELS_CONF`, then `/etc/npu-mt6895/models.conf`, then `/mnt/sysmod/glue/npu-mt6895/models.conf`, and automatically bind-mounts every `/vendor/<dir>/` or host model directory referenced in the file read-only. If `/run/rubens-vendor/lib64/libapuwareutils_v2.mtk.so` is missing, it mounts the built-in shim automatically.
 
 ### `npud` Flags
 
@@ -84,6 +92,7 @@ camera-sample /vendor/etc/camera/quantize_mtk_0.00246_1800-360620_singleinput_bs
 | `--idle-timeout <sec>` | `30` | Exit after N idle seconds with no clients (`0` = stay running) |
 | `--dma-heap <path>` | `/dev/dma_heap/system` | DMA-BUF heap device |
 | `--runtime-lib <lib>` | `libneuron_runtime.5.so` | Neuron Runtime V2 library |
+| `--tflite-lib <lib>` | `libtflite_mtk.so` | Neuron TFLite (`ANeuroPilotTFLite`) library |
 | `--adapter-lib <lib>` | `libneuron_adapter_mgvi.so` | Neuron Adapter library |
 | `--mvpu-lib <lib>` | `libmvpu_runtime.so` | MVPU OpenCL runtime library |
 | `--disable-mvpu` | off | Reject `NPU_MSG_CL_BUILD` (strict `.dla`-only mode) |

@@ -14,7 +14,7 @@ all: client daemon
 
 client: $(BUILD_DIR)/libnpu-mt6895.so $(BUILD_DIR)/libnpu-mt6895.a $(BUILD_DIR)/npu-cli $(BUILD_DIR)/test-npu
 
-daemon: $(BUILD_DIR)/npud
+daemon: $(BUILD_DIR)/npud $(BUILD_DIR)/libapuwareutils_v2.mtk.so
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -34,9 +34,17 @@ $(BUILD_DIR)/npu-cli: tools/npu_cli.c $(BUILD_DIR)/libnpu-mt6895.a include/npu_m
 $(BUILD_DIR)/test-npu: tests/test_npu.c $(BUILD_DIR)/libnpu-mt6895.a include/npu_mt6895.h include/npu_proto.h
 	$(HOST_CC) $(CFLAGS) $< $(BUILD_DIR)/libnpu-mt6895.a -o $@
 
-$(BUILD_DIR)/npud: daemon/npud.c include/npu_proto.h | $(BUILD_DIR)
+DAEMON_SRCS := daemon/npud.c daemon/ipc.c daemon/backend_neuron.c \
+	       daemon/backend_tflite.c daemon/backend_adapter.c \
+	       daemon/backend_mvpu.c
+
+$(BUILD_DIR)/npud: $(DAEMON_SRCS) daemon/npud_internal.h include/npu_proto.h | $(BUILD_DIR)
 	@test -x "$(NDK_CC)" || { echo "Set ANDROID_NDK_HOME to an Android NDK." >&2; exit 1; }
-	$(NDK_CC) $(CFLAGS) -D_FORTIFY_SOURCE=2 $< -ldl -o $@
+	$(NDK_CC) $(CFLAGS) -D_FORTIFY_SOURCE=2 -Wl,--export-dynamic $(DAEMON_SRCS) -ldl -o $@
+
+$(BUILD_DIR)/libapuwareutils_v2.mtk.so: daemon/apuware_stub.c | $(BUILD_DIR)
+	@test -x "$(NDK_CC)" || { echo "Set ANDROID_NDK_HOME to an Android NDK." >&2; exit 1; }
+	$(NDK_CC) -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC $< -o $@
 
 clean:
 	rm -rf $(BUILD_DIR)

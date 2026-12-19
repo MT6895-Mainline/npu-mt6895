@@ -15,6 +15,9 @@ fi
 [[ -f $models ]] || { echo "Missing models manifest: $models" >&2; exit 1; }
 
 default_libs="libapu_mdw.so libapu_mdw_batch.so mt6895/libneuron_runtime.5.so libneuron_adapter_mgvi.so libcmdl.so libged.so libgralloc_extra.so"
+tflite_libs=(
+    libtflite_mtk.so libflatbuffers-cpp.so libruy.so libtextclassifier_hash.so
+)
 mvpu_libs=(
     libmvpu_runtime.so libmvpu_runtime_pub.so
     libmvpu_config_data.so libmvpu_config.so
@@ -32,12 +35,22 @@ args=()
 for lib in "${vendor_libs[@]}"; do
     args+=(--vendor-lib "$lib")
 done
-if [[ -z ${NPU_VENDOR_LIBS:-} && ${NPU_ENABLE_MVPU:-1} == 1 ]]; then
-    for lib in "${mvpu_libs[@]}"; do
+if [[ -z ${NPU_VENDOR_LIBS:-} ]]; then
+    for lib in "${tflite_libs[@]}"; do
         if [[ -e /run/rubens-vendor/lib64/$lib ]]; then
             args+=(--vendor-lib "$lib")
         fi
     done
+    if [[ ! -e /run/rubens-vendor/lib64/libapuwareutils_v2.mtk.so && -f $dir/libapuwareutils_v2.mtk.so ]]; then
+        args+=(--bind "$dir/libapuwareutils_v2.mtk.so:/vendor/lib64/libapuwareutils_v2.mtk.so:ro")
+    fi
+    if [[ ${NPU_ENABLE_MVPU:-1} == 1 ]]; then
+        for lib in "${mvpu_libs[@]}"; do
+            if [[ -e /run/rubens-vendor/lib64/$lib ]]; then
+                args+=(--vendor-lib "$lib")
+            fi
+        done
+    fi
 fi
 args+=(
     --dev apusys
@@ -45,16 +58,22 @@ args+=(
     --bind "$models:/etc/npu-mt6895/models.conf:ro"
 )
 
-# Auto-derive unique read-only /vendor/<dir> bind mounts from models.conf.
+# Auto-derive unique read-only model directory bind mounts from models.conf.
 declare -A seen_dirs=()
 while read -r id mpath _; do
     [[ -z ${id:-} || $id == \#* || -z ${mpath:-} ]] && continue
     if [[ $mpath == /vendor/* ]]; then
         rel=${mpath#/vendor/}
         rel=$(dirname "$rel")
-        if [[ $rel != . && $rel != *..* && -z ${seen_dirs[$rel]:-} ]]; then
-            seen_dirs[$rel]=1
+        if [[ $rel != . && $rel != *..* && -z ${seen_dirs[/vendor/$rel]:-} ]]; then
+            seen_dirs[/vendor/$rel]=1
             args+=(--vendor-dir "$rel")
+        fi
+    elif [[ $mpath == /* && $mpath != *..* ]]; then
+        mdir=$(dirname "$mpath")
+        if [[ $mdir != / && -d $mdir && -z ${seen_dirs[$mdir]:-} ]]; then
+            seen_dirs[$mdir]=1
+            args+=(--bind "$mdir:$mdir:ro")
         fi
     fi
 done < "$models"
