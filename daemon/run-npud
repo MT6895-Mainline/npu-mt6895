@@ -4,18 +4,12 @@
 set -euo pipefail
 dir=$(dirname "$(realpath "$0")")
 bionic_run=${RUBENS_BIONIC_RUN:-/mnt/sysmod/glue/scripts/rubens-bionic-run}
-if [[ -n ${NPU_MODELS_CONF:-} ]]; then
-    models=$NPU_MODELS_CONF
-elif [[ -f /etc/npu-mt6895/models.conf ]]; then
-    models=/etc/npu-mt6895/models.conf
-else
-    models=/mnt/sysmod/glue/npu-mt6895/models.conf
-fi
 [[ -x $bionic_run ]] || { echo "Missing $bionic_run" >&2; exit 1; }
-[[ -f $models ]] || { echo "Missing models manifest: $models" >&2; exit 1; }
 
-default_libs="libapu_mdw.so libapu_mdw_batch.so mt6895/libneuron_runtime.5.so libneuron_adapter_mgvi.so libcmdl.so libged.so libgralloc_extra.so"
+default_libs="libapu_mdw.so libapu_mdw_batch.so libapusys_edma.so mt6895/libneuron_runtime.5.so libneuron_graph_delegate.mtk.so vendor.mediatek.hardware.apuware.utils@2.0.so libcmdl.so libged.so libgralloc_extra.so"
 tflite_libs=(
+    # The TFLite Neuron delegate loads this adapter dynamically.
+    libneuron_adapter_mgvi.so
     libtflite_mtk.so libflatbuffers-cpp.so libruy.so libtextclassifier_hash.so
 )
 mvpu_libs=(
@@ -33,7 +27,9 @@ read -ra vendor_libs <<< "${NPU_VENDOR_LIBS:-$default_libs}"
 
 args=()
 for lib in "${vendor_libs[@]}"; do
-    args+=(--vendor-lib "$lib")
+    if [[ -e /run/rubens-vendor/lib64/$lib ]]; then
+        args+=(--vendor-lib "$lib")
+    fi
 done
 if [[ -z ${NPU_VENDOR_LIBS:-} ]]; then
     for lib in "${tflite_libs[@]}"; do
@@ -52,30 +48,6 @@ if [[ -z ${NPU_VENDOR_LIBS:-} ]]; then
         done
     fi
 fi
-args+=(
-    --dev apusys
-    --dev dma_heap
-    --bind "$models:/etc/npu-mt6895/models.conf:ro"
-)
+args+=(--dev apusys --dev dma_heap)
 
-# Auto-derive unique read-only model directory bind mounts from models.conf.
-declare -A seen_dirs=()
-while read -r id mpath _; do
-    [[ -z ${id:-} || $id == \#* || -z ${mpath:-} ]] && continue
-    if [[ $mpath == /vendor/* ]]; then
-        rel=${mpath#/vendor/}
-        rel=$(dirname "$rel")
-        if [[ $rel != . && $rel != *..* && -z ${seen_dirs[/vendor/$rel]:-} ]]; then
-            seen_dirs[/vendor/$rel]=1
-            args+=(--vendor-dir "$rel")
-        fi
-    elif [[ $mpath == /* && $mpath != *..* ]]; then
-        mdir=$(dirname "$mpath")
-        if [[ $mdir != / && -d $mdir && -z ${seen_dirs[$mdir]:-} ]]; then
-            seen_dirs[$mdir]=1
-            args+=(--bind "$mdir:$mdir:ro")
-        fi
-    fi
-done < "$models"
-
-exec "$bionic_run" "${args[@]}" -- "$dir/npud" --models /etc/npu-mt6895/models.conf "$@"
+exec "$bionic_run" "${args[@]}" -- "$dir/npud" "$@"

@@ -19,10 +19,14 @@
 
 #include "npud_internal.h"
 
-struct model_entry g_models[NPU_MAX_MODELS];
-size_t g_num_models;
-struct session_entry g_sessions[MAX_SESSIONS];
-uint64_t g_next_session = 1;
+pthread_mutex_t g_models_mu = PTHREAD_MUTEX_INITIALIZER;
+struct model_entry g_models[MAX_MODEL_INSTANCES];
+pthread_mutex_t g_mvpu_mu = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t g_graph_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t sessions_mu = PTHREAD_MUTEX_INITIALIZER;
+static struct session_entry sessions[MAX_SESSIONS];
+static uint64_t next_session = 1;
+static pthread_mutex_t heap_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_heap_fd = -1;
 
 uint64_t now_us(void)
@@ -42,18 +46,20 @@ void *must_sym(void *so, const char *name)
 
 int alloc_dmabuf(size_t bytes)
 {
-	if (g_heap_fd < 0) {
+	pthread_mutex_lock(&heap_mu);
+	if (g_heap_fd < 0)
 		g_heap_fd = open(g_cfg.dma_heap, O_RDONLY | O_CLOEXEC);
-		if (g_heap_fd < 0) {
-			fprintf(stderr, "npud: open %s failed: %m\n", g_cfg.dma_heap);
-			return -1;
-		}
+	int heap_fd = g_heap_fd;
+	pthread_mutex_unlock(&heap_mu);
+	if (heap_fd < 0) {
+		fprintf(stderr, "npud: open %s failed: %m\n", g_cfg.dma_heap);
+		return -1;
 	}
 	struct dma_heap_allocation_data data = {
 		.len = bytes,
 		.fd_flags = O_RDWR | O_CLOEXEC,
 	};
-	if (ioctl(g_heap_fd, DMA_HEAP_IOCTL_ALLOC, &data) != 0) {
+	if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &data) != 0) {
 		fprintf(stderr, "npud: DMA_HEAP_IOCTL_ALLOC(%zu) failed: %m\n", bytes);
 		return -1;
 	}
@@ -131,9 +137,14 @@ int send_resp(int cfd, const struct npu_resp *resp, const int *fds, size_t nfds)
 	}
 	ssize_t n;
 	do {
-		n = sendmsg(cfd, &msg, MSG_NOSIGNAL);
+		n = sendmsg(cfd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
 	} while (n < 0 && errno == EINTR);
-	return n == (ssize_t)sizeof(*resp) ? 0 : -1;
+	if (n == (ssize_t)sizeof(*resp))
+		return 0;
+	/* A lost reply would desynchronize the connection. Never block a backend
+	 * on a client that stopped reading its replies. */
+	shutdown(cfd, SHUT_RDWR);
+	return -1;
 }
 
 int recv_req(int cfd, struct npu_req *req, int *fds, size_t *nfds)
@@ -184,14 +195,6 @@ void fill_info(struct npu_resp_info *out, const struct session_entry *s,
 {
 	memset(out, 0, sizeof(*out));
 	out->session_id = s->id;
-	if (s->is_stream) {
-		out->num_inputs = 1;
-		out->num_outputs = 1;
-		out->dmabuf_direct = 1;
-		out->inputs[0].bytes = NPU_NR_BYTES;
-		out->outputs[0].bytes = NPU_NR_BYTES;
-		return;
-	}
 	out->num_inputs = m->num_inputs;
 	out->num_outputs = m->num_outputs;
 	out->dmabuf_direct = m->is_tflite ? 0u : ((g_dmabuf_mode >= 1) ? 1u : 0u);
@@ -201,111 +204,120 @@ void fill_info(struct npu_resp_info *out, const struct session_entry *s,
 		out->outputs[i] = m->outputs[i];
 }
 
-int load_manifest(const char *path)
+/* Only the owning connection thread ever uses or releases a session. The lock
+ * protects slot membership, client_idx and id. Jobs hold model references. */
+static struct session_entry *find_owned(int cidx, uint64_t sid)
 {
-	FILE *fp = fopen(path, "r");
-	if (!fp) {
-		fprintf(stderr, "npud: cannot open models manifest %s: %m\n", path);
-		return -1;
+	struct session_entry *found = NULL;
+	pthread_mutex_lock(&sessions_mu);
+	for (size_t i = 0; i < MAX_SESSIONS; i++) {
+		struct session_entry *s = &sessions[i];
+		if (s->in_use && s->client_idx == cidx && (!sid || s->id == sid)) {
+			found = s;
+			break;
+		}
 	}
-	char line[512];
-	unsigned int lineno = 0;
-	while (fgets(line, sizeof(line), fp)) {
-		lineno++;
-		char *p = line;
-		while (*p == ' ' || *p == '\t')
-			p++;
-		if (*p == '\0' || *p == '\n' || *p == '#')
-			continue;
-		char id[NPU_MAX_NAME], mpath[256];
-		if (sscanf(p, "%63s %255s", id, mpath) != 2) {
-			fprintf(stderr, "npud: %s:%u: invalid entry\n", path, lineno);
-			fclose(fp);
-			return -1;
-		}
-		if (mpath[0] != '/' || strstr(mpath, "..")) {
-			fprintf(stderr, "npud: %s:%u: unsafe model path %s\n", path, lineno, mpath);
-			fclose(fp);
-			return -1;
-		}
-		if (g_num_models >= NPU_MAX_MODELS) {
-			fprintf(stderr, "npud: too many models (max %u)\n", NPU_MAX_MODELS);
-			fclose(fp);
-			return -1;
-		}
-		for (size_t i = 0; i < g_num_models; i++) {
-			if (!strcmp(g_models[i].id, id)) {
-				fprintf(stderr, "npud: duplicate model id %s\n", id);
-				fclose(fp);
-				return -1;
-			}
-		}
-		struct model_entry *m = &g_models[g_num_models++];
-		memset(m, 0, sizeof(*m));
-		strncpy(m->id, id, sizeof(m->id) - 1);
-		strncpy(m->path, mpath, sizeof(m->path) - 1);
-		m->is_tflite = tflite_has_suffix(m->path);
-	}
-	fclose(fp);
-	fprintf(stderr, "npud: registered %zu model(s) from %s\n", g_num_models, path);
-	return 0;
+	pthread_mutex_unlock(&sessions_mu);
+	return found;
 }
 
 struct session_entry *find_session(int cidx, uint64_t sid)
 {
-	if (!sid)
-		return NULL;
-	for (size_t i = 0; i < MAX_SESSIONS; i++) {
-		if (g_sessions[i].in_use &&
-		    g_sessions[i].client_idx == cidx &&
-		    g_sessions[i].id == sid)
-			return &g_sessions[i];
-	}
-	return NULL;
+	return sid ? find_owned(cidx, sid) : NULL;
 }
 
-struct session_entry *alloc_session_slot(void)
+struct session_entry *alloc_session_slot(int cidx)
 {
+	struct session_entry *s = NULL;
+	pthread_mutex_lock(&sessions_mu);
 	for (size_t i = 0; i < MAX_SESSIONS; i++) {
-		if (!g_sessions[i].in_use) {
-			memset(&g_sessions[i], 0, sizeof(g_sessions[i]));
-			g_sessions[i].stream_fd[0] = g_sessions[i].stream_fd[1] = -1;
-			return &g_sessions[i];
-		}
+		if (sessions[i].in_use)
+			continue;
+		s = &sessions[i];
+		*s = (struct session_entry) {
+			.in_use = true, .client_idx = cidx, .id = next_session++,
+			.model_idx = MAX_MODEL_INSTANCES,
+		};
+		break;
 	}
-	return NULL;
+	pthread_mutex_unlock(&sessions_mu);
+	return s;
+}
+
+void free_session_slot(struct session_entry *s)
+{
+	pthread_mutex_lock(&sessions_mu);
+	s->in_use = false;
+	pthread_mutex_unlock(&sessions_mu);
+}
+
+void release_model_if_unused_locked(size_t midx)
+{
+	if (midx >= MAX_MODEL_INSTANCES)
+		return;
+	struct model_entry *m = &g_models[midx];
+	if (!m->rt || m->active_sessions > 0 || m->active_jobs > 0)
+		return;
+	if (m->is_tflite)
+		tflite_release_model(m);
+	else
+		neuron_release_model(m);
+	if (m->is_ephemeral && m->path[0])
+		unlink(m->path);
+	m->path[0] = '\0';
+	m->is_ephemeral = false;
+	m->has_opts = false;
+	m->content_hash = 0;
+	m->content_bytes = 0;
+	m->opts_hash = 0;
+	memset(&m->opts, 0, sizeof(m->opts));
 }
 
 void release_session(struct session_entry *s)
 {
 	if (!s->in_use)
 		return;
-	if (s->is_stream)
-		adapter_release_session(s);
-	if (s->is_cl)
+	size_t midx = s->model_idx;
+	if (s->is_cl) {
+		pthread_mutex_lock(&g_mvpu_mu);
 		mvpu_release_session(s);
-	memset(s, 0, sizeof(*s));
-	s->stream_fd[0] = s->stream_fd[1] = -1;
+		pthread_mutex_unlock(&g_mvpu_mu);
+	} else if (s->is_graph) {
+		pthread_mutex_lock(&g_graph_mu);
+		graph_release_session(s);
+		pthread_mutex_unlock(&g_graph_mu);
+	} else if (midx < MAX_MODEL_INSTANCES) {
+		npu_sched_detach_session(g_sched, s->client_idx, s->id);
+		pthread_mutex_lock(&g_models_mu);
+		if (g_models[midx].active_sessions > 0)
+			g_models[midx].active_sessions--;
+		release_model_if_unused_locked(midx);
+		pthread_mutex_unlock(&g_models_mu);
+	}
+	free_session_slot(s);
 }
 
 void close_client_sessions(int cidx)
 {
-	for (size_t i = 0; i < MAX_SESSIONS; i++) {
-		if (g_sessions[i].in_use && g_sessions[i].client_idx == cidx)
-			release_session(&g_sessions[i]);
-	}
+	npu_sched_detach_client(g_sched, cidx);
+	struct session_entry *s;
+	while ((s = find_owned(cidx, 0)) != NULL)
+		release_session(s);
 }
 
 void release_all_models(void)
 {
-	for (size_t i = 0; i < g_num_models; i++) {
+	for (size_t i = 0; i < MAX_MODEL_INSTANCES; i++) {
 		if (!g_models[i].rt)
 			continue;
 		if (g_models[i].is_tflite)
 			tflite_release_model(&g_models[i]);
 		else
 			neuron_release_model(&g_models[i]);
+		if (g_models[i].is_ephemeral && g_models[i].path[0])
+			unlink(g_models[i].path);
 	}
-	adapter_release_all();
 	mvpu_release_all();
+	graph_release_all();
+	edma_release_all();
 }

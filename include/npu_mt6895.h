@@ -26,12 +26,21 @@ struct npu_model_info {
 npu_ctx *npu_connect(const char *sock_path);
 void npu_disconnect(npu_ctx *ctx);
 
-/* List trusted model IDs registered on the server. */
-int npu_list_models(npu_ctx *ctx, char names[][NPU_MAX_NAME],
-		    size_t max_models, size_t *out_count);
+/* Query daemon capabilities, enabled backends, and hardware limits. */
+int npu_get_caps(npu_ctx *ctx, struct npu_caps *out);
 
-/* Open/close a session for a registered model ID. */
-npu_session *npu_open(npu_ctx *ctx, const char *model_id);
+/* Open/close a session from a local model file path or caller-supplied fd.
+ * npu_open() opens path on the client side and forwards the fd to npud.
+ * Pass opts == NULL for backend defaults. */
+npu_session *npu_open(npu_ctx *ctx, const char *model_path,
+		      const struct npu_open_opts *opts);
+npu_session *npu_open_fd(npu_ctx *ctx, int model_fd, uint32_t format,
+			 const struct npu_open_opts *opts);
+/* Open/execute a dynamic graph session from JSON (libneuron_graph_delegate.mtk.so). */
+npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
+				 int enable_cache);
+int          npu_graph_run(npu_session *sess, const int *in_fds, size_t num_in,
+			   const int *out_fds, size_t num_out, uint64_t *out_exec_us);
 void npu_close(npu_session *sess);
 
 /* Retrieve input/output tensor descriptors for an open session. */
@@ -44,13 +53,13 @@ int npu_alloc_dmabuf(npu_ctx *ctx, size_t bytes, int *out_fd);
 int npu_run(npu_session *sess, const int *in_fds, size_t num_in,
 	    const int *out_fds, size_t num_out, uint64_t *out_exec_us);
 
-/* Open a persistent stream session (e.g. NPU_STREAM_RUBENS_NR) whose DMA-BUFs
- * remain bound on the server for low-overhead per-frame execution. */
-npu_session *npu_stream_open(npu_ctx *ctx, const char *model_id,
-			     int *out_in_fd, int *out_out_fd);
+/* Submit inference asynchronously through the daemon priority scheduler. */
+int npu_submit(npu_session *sess, const int *in_fds, size_t num_in,
+	       const int *out_fds, size_t num_out, uint64_t *out_job_id);
 
-/* Trigger one frame on a persistent stream session (zero fd passing). */
-int npu_stream_run(npu_session *sess, uint64_t *out_exec_us);
+/* Wait for an asynchronously submitted job (timeout_ms < 0 waits indefinitely). */
+int npu_wait(npu_session *sess, uint64_t job_id, int timeout_ms,
+	     uint64_t *out_exec_us);
 
 /* Compile an OpenCL 1.2 kernel for MVPU and return a session handle. */
 npu_session *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *source);
@@ -62,6 +71,19 @@ npu_session *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *sou
 int npu_cl_run(npu_session *sess, uint32_t work_dim, const uint32_t gsz[3],
 	       const int *buf_fds, size_t num_bufs, uint32_t buf_modes,
 	       const uint32_t *scalars, size_t num_scalars, uint64_t *out_exec_us);
+
+/* Launch an MVPU OpenCL kernel batch (repeat launches via clCreateBatchMTK). */
+int npu_cl_batch_run(npu_session *sess, uint32_t work_dim, const uint32_t gsz[3],
+		     const int *buf_fds, size_t num_bufs, uint32_t buf_modes,
+		     const uint32_t *scalars, size_t num_scalars,
+		     uint32_t repeat, uint64_t *out_exec_us);
+
+/* Execute a hardware EDMA operation (libapusys_edma.so). */
+int npu_edma_run(npu_ctx *ctx, int src_fd, int dst_fd,
+		 const struct npu_edma_desc *desc, uint64_t *out_exec_us);
+
+/* Last enum npu_status returned on this context (useful after NULL returns). */
+int npu_last_error(const npu_ctx *ctx);
 
 /* Human-readable error message for enum npu_status codes. */
 const char *npu_strerror(int err);

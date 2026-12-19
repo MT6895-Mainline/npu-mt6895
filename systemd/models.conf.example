@@ -1,4 +1,0 @@
-# MT6895 NPU trusted model manifest
-# Format: <model_id> <path-inside-bionic-chroot>
-# Only models listed here can be opened by clients.
-camera-sample /vendor/etc/camera/quantize_mtk_0.00246_1800-360620_singleinput_bs1_1285.dla

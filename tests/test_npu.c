@@ -68,7 +68,7 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 int main(int argc, char **argv)
 {
 	const char *sock = argc >= 2 ? argv[1] : NPU_DEFAULT_SOCK;
-	const char *model_id = argc >= 3 ? argv[2] : "camera-sample";
+	const char *model_path = argc >= 3 ? argv[2] : "/opt/npu-models/unet_bayer_fast_npu.tflite";
 	int fails = 0;
 
 	npu_ctx *c1 = npu_connect(sock);
@@ -76,30 +76,22 @@ int main(int argc, char **argv)
 		fprintf(stderr, "FAIL: connect %s: %m\n", sock);
 		return 1;
 	}
-	char names[NPU_MAX_MODELS][NPU_MAX_NAME];
-	size_t count = 0;
-	if (npu_list_models(c1, names, NPU_MAX_MODELS, &count) != NPU_OK || count == 0) {
-		fprintf(stderr, "FAIL: list models\n");
-		return 1;
-	}
-	printf("PASS: list (%zu models, first=%s)\n", count, names[0]);
-
-	if (npu_open(c1, "../../etc/passwd") != NULL) {
+	if (npu_open(c1, "../../etc/passwd", NULL) != NULL) {
 		fprintf(stderr, "FAIL: untrusted model id accepted\n");
 		fails++;
 	} else {
 		printf("PASS: unknown/unsafe model id rejected\n");
 	}
 
-	npu_session *s1 = npu_open(c1, model_id);
+	npu_session *s1 = npu_open(c1, model_path, NULL);
 	if (!s1) {
-		fprintf(stderr, "FAIL: open %s\n", model_id);
+		fprintf(stderr, "FAIL: open %s\n", model_path);
 		return 1;
 	}
 	struct npu_model_info info;
 	npu_get_info(s1, &info);
 	printf("PASS: open %s (in=%u out=%u in0=%" PRIu64 " out0=%" PRIu64 ")\n",
-	       model_id, info.num_inputs, info.num_outputs,
+	       model_path, info.num_inputs, info.num_outputs,
 	       info.inputs[0].bytes, info.outputs[0].bytes);
 
 	/* Bad buffer size test */
@@ -124,9 +116,9 @@ int main(int argc, char **argv)
 		fails++;
 	}
 	npu_ctx *c2 = npu_connect(sock);
-	npu_session *s2 = c2 ? npu_open(c2, model_id) : NULL;
+	npu_session *s2 = c2 ? npu_open(c2, model_path, NULL) : NULL;
 	if (!s2) {
-		fprintf(stderr, "FAIL: client2 open %s\n", model_id);
+		fprintf(stderr, "FAIL: client2 open %s\n", model_path);
 		fails++;
 	} else {
 		if (fill_and_run(c2, s2, &info, 0x00, &h0_b, &t1) != NPU_OK ||
@@ -160,54 +152,6 @@ int main(int argc, char **argv)
 	}
 
 	npu_close(s1);
-
-	/* Unified stream backend check ("rubens-preview-nr" via Neuron Adapter). */
-	int nr_in = -1, nr_out = -1;
-	npu_session *nr = npu_stream_open(c1, NPU_STREAM_RUBENS_NR, &nr_in, &nr_out);
-	if (!nr || nr_in < 0 || nr_out < 0) {
-		fprintf(stderr, "FAIL: stream_open %s\n", NPU_STREAM_RUBENS_NR);
-		fails++;
-	} else {
-		uint8_t *pi = mmap(NULL, NPU_NR_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, nr_in, 0);
-		uint8_t *po = mmap(NULL, NPU_NR_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, nr_out, 0);
-		if (pi == MAP_FAILED || po == MAP_FAILED) {
-			fprintf(stderr, "FAIL: mmap stream buffers\n");
-			fails++;
-		} else {
-			dmabuf_sync(nr_in, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-			memset(pi, 100, NPU_NR_BYTES);
-			dmabuf_sync(nr_in, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-			uint64_t nr_us = 0, last_us = 0;
-			int stream_ok = 1;
-			for (int i = 0; i < 6; i++) {
-				if (npu_stream_run(nr, &last_us) != NPU_OK) {
-					fprintf(stderr, "FAIL: stream_run iter %d\n", i);
-					stream_ok = 0;
-					break;
-				}
-				nr_us = last_us;
-			}
-			if (stream_ok) {
-				dmabuf_sync(nr_out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-				int center = po[100 * NPU_NR_PITCH + 100];
-				dmabuf_sync(nr_out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-				if (center < 99 || center > 101) {
-					fprintf(stderr, "FAIL: stream DC gain mismatch: got %d expected ~100\n", center);
-					fails++;
-				} else {
-					printf("PASS: stream %s DC=%d last=%" PRIu64 " us\n",
-					       NPU_STREAM_RUBENS_NR, center, nr_us);
-				}
-			} else {
-				fails++;
-			}
-			munmap(pi, NPU_NR_BYTES);
-			munmap(po, NPU_NR_BYTES);
-		}
-		close(nr_in);
-		close(nr_out);
-		npu_close(nr);
-	}
 
 	/* MVPU OpenCL 1.2 backend check via unified npud. */
 	const char *cl_src =

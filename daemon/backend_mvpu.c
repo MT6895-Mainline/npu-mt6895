@@ -32,6 +32,8 @@ typedef struct _cl_mem *cl_mem;
 typedef struct _cl_program *cl_program;
 typedef struct _cl_kernel *cl_kernel;
 typedef struct _cl_event *cl_event;
+typedef struct _cl_batch_mtk *cl_batch_mtk;
+typedef struct _cl_batch_event_mtk *cl_batch_event_mtk;
 
 enum {
 	CL_OK = 0,
@@ -69,6 +71,14 @@ struct cl_api {
 	cl_int (*ReleaseProgram)(cl_program);
 	cl_int (*ReleaseCommandQueue)(cl_command_queue);
 	cl_int (*ReleaseContext)(cl_context);
+	/* Optional MTK OpenCL Batch extension (libmvpu_runtime.so) */
+	cl_batch_mtk (*CreateBatchMTK)(cl_context, cl_device_id, const char *, const void *, cl_int *);
+	cl_int (*BatchNDRangeKernelMTK)(cl_batch_mtk, cl_kernel, cl_uint, const size_t *, const size_t *,
+					const size_t *, cl_uint, const cl_event *, cl_event *, void *);
+	cl_int (*FinalizeBatchMTK)(cl_batch_mtk);
+	cl_int (*EnqueueBatchMTK)(cl_command_queue, cl_batch_mtk, cl_uint, const cl_batch_event_mtk *,
+				  cl_batch_event_mtk *);
+	cl_int (*ReleaseBatchMTK)(cl_batch_mtk);
 	cl_device_id dev;
 	cl_context ctx;
 	cl_command_queue q;
@@ -108,6 +118,11 @@ static int ensure_mvpu_loaded(void)
 	LOAD_CL(ReleaseCommandQueue);
 	LOAD_CL(ReleaseContext);
 #undef LOAD_CL
+	g_cl.CreateBatchMTK         = dlsym(so, "clCreateBatchMTK");
+	g_cl.BatchNDRangeKernelMTK  = dlsym(so, "clBatchNDRangeKernelMTK");
+	g_cl.FinalizeBatchMTK       = dlsym(so, "clFinalizeBatchMTK");
+	g_cl.EnqueueBatchMTK        = dlsym(so, "clEnqueueBatchMTK");
+	g_cl.ReleaseBatchMTK        = dlsym(so, "clReleaseBatchMTK");
 	if (!g_cl.GetPlatformIDs || !g_cl.GetDeviceIDs || !g_cl.CreateContext ||
 	    !g_cl.CreateCommandQueue || !g_cl.CreateBuffer || !g_cl.CreateProgramWithSource ||
 	    !g_cl.BuildProgram || !g_cl.GetProgramBuildInfo || !g_cl.CreateKernel ||
@@ -152,6 +167,7 @@ void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
 			  int *fds, size_t nfds)
 {
 	struct npu_resp resp;
+	struct session_entry *s = NULL;
 	if (!g_cfg.enable_mvpu) {
 		init_resp(&resp, NPU_ERR_BACKEND);
 		goto reply;
@@ -161,7 +177,7 @@ void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
 		init_resp(&resp, NPU_ERR_PROTO);
 		goto reply;
 	}
-	struct session_entry *s = alloc_session_slot();
+	s = alloc_session_slot(cidx);
 	if (!s) {
 		init_resp(&resp, NPU_ERR_LIMIT);
 		goto reply;
@@ -229,16 +245,15 @@ void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
 		goto reply;
 	}
 
-	s->in_use = true;
 	s->is_cl = true;
-	s->client_idx = cidx;
-	s->id = g_next_session++;
 	s->cl_prog = prog;
 	s->cl_kern = kern;
 	init_resp(&resp, NPU_OK);
 	resp.payload.info.session_id = s->id;
 
 reply:
+	if (s && resp.status != NPU_OK)
+		free_session_slot(s);
 	for (size_t i = 0; i < nfds; i++)
 		close(fds[i]);
 	send_resp(cfd, &resp, NULL, 0);
@@ -346,6 +361,150 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 		sync_buf(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 		if (err != CL_OK) {
 			fprintf(stderr, "npud: clEnqueueReadBuffer[%u] failed (%d)\n", i, err);
+			init_resp(&resp, NPU_ERR_BACKEND);
+			goto cleanup;
+		}
+	}
+	init_resp(&resp, NPU_OK);
+	resp.exec_us = elapsed;
+
+cleanup:
+	for (uint32_t i = 0; i < nbuf; i++) {
+		if (mems[i])
+			g_cl.ReleaseMemObject(mems[i]);
+		if (mapped[i])
+			munmap(mapped[i], sizes[i]);
+	}
+reply:
+	for (size_t i = 0; i < nfds; i++)
+		close(fds[i]);
+	send_resp(cfd, &resp, NULL, 0);
+}
+
+void mvpu_handle_cl_batch_run(int cidx, int cfd, const struct npu_req *req,
+			      int *fds, size_t nfds)
+{
+	struct npu_resp resp;
+	struct session_entry *s = find_session(cidx, req->session_id);
+	if (!s || !s->is_cl || !s->cl_kern) {
+		init_resp(&resp, NPU_ERR_INVALID_SESSION);
+		goto reply;
+	}
+	uint32_t dim = req->flags & 0x3u;
+	uint32_t repeat = (req->flags >> 8) & 0xffu;
+	if (!repeat)
+		repeat = 1;
+	uint32_t nbuf = req->num_inputs;
+	uint32_t nsca = req->num_outputs;
+	if (dim < 1 || dim > 3 || nbuf > NPU_MAX_IO || nsca > NPU_CL_MAX_SCALARS ||
+	    nfds != (size_t)nbuf) {
+		init_resp(&resp, NPU_ERR_PROTO);
+		goto reply;
+	}
+	int rc = ensure_mvpu_loaded();
+	if (rc != NPU_OK) {
+		init_resp(&resp, rc);
+		goto reply;
+	}
+	if (!g_cl.CreateBatchMTK || !g_cl.BatchNDRangeKernelMTK ||
+	    !g_cl.FinalizeBatchMTK || !g_cl.EnqueueBatchMTK || !g_cl.ReleaseBatchMTK) {
+		init_resp(&resp, NPU_ERR_BACKEND);
+		goto reply;
+	}
+
+	cl_mem mems[NPU_MAX_IO] = {0};
+	void *mapped[NPU_MAX_IO] = {0};
+	size_t sizes[NPU_MAX_IO] = {0};
+	uint32_t modes[NPU_MAX_IO] = {0};
+	cl_kernel kern = (cl_kernel)s->cl_kern;
+	cl_int err = CL_OK;
+
+	for (uint32_t i = 0; i < nbuf; i++) {
+		modes[i] = (req->cl.buf_modes >> (i * 2u)) & 0x3u;
+		if (!modes[i])
+			modes[i] = NPU_CL_BUF_RW;
+		off_t fsz = lseek(fds[i], 0, SEEK_END);
+		if (fsz <= 0 || (uint64_t)fsz > NPU_MAX_TENSOR_BYTES) {
+			init_resp(&resp, NPU_ERR_SIZE);
+			goto cleanup;
+		}
+		sizes[i] = (size_t)fsz;
+		mapped[i] = mmap(NULL, sizes[i], PROT_READ | PROT_WRITE, MAP_SHARED, fds[i], 0);
+		if (mapped[i] == MAP_FAILED) {
+			mapped[i] = NULL;
+			init_resp(&resp, NPU_ERR_IO);
+			goto cleanup;
+		}
+		cl_mem_flags mf = (modes[i] == NPU_CL_BUF_READ) ? CL_MEM_RO :
+				  (modes[i] == NPU_CL_BUF_WRITE) ? CL_MEM_WO : CL_MEM_RW;
+		mems[i] = g_cl.CreateBuffer(g_cl.ctx, mf, sizes[i], NULL, &err);
+		if (!mems[i] || err != CL_OK) {
+			init_resp(&resp, NPU_ERR_BACKEND);
+			goto cleanup;
+		}
+		if (modes[i] & NPU_CL_BUF_READ) {
+			sync_buf(fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+			err = g_cl.EnqueueWriteBuffer(g_cl.q, mems[i], CL_BOOL_TRUE, 0, sizes[i],
+						      mapped[i], 0, NULL, NULL);
+			sync_buf(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+			if (err != CL_OK) {
+				init_resp(&resp, NPU_ERR_BACKEND);
+				goto cleanup;
+			}
+		}
+		err = g_cl.SetKernelArg(kern, i, sizeof(cl_mem), &mems[i]);
+		if (err != CL_OK) {
+			init_resp(&resp, NPU_ERR_BACKEND);
+			goto cleanup;
+		}
+	}
+	for (uint32_t i = 0; i < nsca; i++) {
+		uint32_t v = req->cl.scalars[i];
+		err = g_cl.SetKernelArg(kern, nbuf + i, sizeof(v), &v);
+		if (err != CL_OK) {
+			init_resp(&resp, NPU_ERR_BACKEND);
+			goto cleanup;
+		}
+	}
+
+	size_t gsz[3] = { req->cl.gsz[0], req->cl.gsz[1], req->cl.gsz[2] };
+	cl_batch_mtk batch = g_cl.CreateBatchMTK(g_cl.ctx, g_cl.dev, "npu_batch", NULL, &err);
+	if (!batch || err != CL_OK) {
+		fprintf(stderr, "npud: clCreateBatchMTK failed (%d)\n", err);
+		init_resp(&resp, NPU_ERR_BACKEND);
+		goto cleanup;
+	}
+	for (uint32_t r = 0; r < repeat; r++) {
+		err = g_cl.BatchNDRangeKernelMTK(batch, kern, dim, NULL, gsz, NULL, 0, NULL, NULL, NULL);
+		if (err != CL_OK) {
+			fprintf(stderr, "npud: clBatchNDRangeKernelMTK[%u] failed (%d)\n", r, err);
+			g_cl.ReleaseBatchMTK(batch);
+			init_resp(&resp, NPU_ERR_BACKEND);
+			goto cleanup;
+		}
+	}
+	uint64_t t0 = now_us();
+	err = g_cl.FinalizeBatchMTK(batch);
+	if (err == CL_OK)
+		err = g_cl.EnqueueBatchMTK(g_cl.q, batch, 0, NULL, NULL);
+	if (err == CL_OK)
+		err = g_cl.Finish(g_cl.q);
+	uint64_t elapsed = now_us() - t0;
+	g_cl.ReleaseBatchMTK(batch);
+	if (err != CL_OK) {
+		fprintf(stderr, "npud: MVPU batch finalize/enqueue failed (%d)\n", err);
+		init_resp(&resp, NPU_ERR_BACKEND);
+		goto cleanup;
+	}
+
+	for (uint32_t i = 0; i < nbuf; i++) {
+		if (!(modes[i] & NPU_CL_BUF_WRITE))
+			continue;
+		sync_buf(fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+		err = g_cl.EnqueueReadBuffer(g_cl.q, mems[i], CL_BOOL_TRUE, 0, sizes[i],
+					     mapped[i], 0, NULL, NULL);
+		sync_buf(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+		if (err != CL_OK) {
 			init_resp(&resp, NPU_ERR_BACKEND);
 			goto cleanup;
 		}

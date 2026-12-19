@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <inttypes.h>
 #include <linux/dma-buf.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,8 +23,24 @@ struct nr_request {
 };
 
 typedef int (*nr_size_fn)(void *, uint64_t, size_t *);
+typedef int (*nr_rank_fn)(void *, uint64_t, uint32_t *);
+typedef int (*nr_dims_fn)(void *, uint64_t, uint32_t *);
 _Static_assert(sizeof(struct nr_tensor) == 24 && sizeof(struct nr_request) == 16,
 	       "ARM64 Neuron Runtime V2 ABI required");
+
+/* MediaTek Neuron Runtime V2 QoSOptions (32 bytes, verified via ldp q0, q1). */
+struct nr_qos_options {
+	uint8_t  preference;
+	uint8_t  priority;
+	uint8_t  boost_value;
+	uint8_t  pad[5];
+	uint32_t deadline;
+	uint32_t abort_time;
+	uint32_t max_fps;
+	uint32_t min_fps;
+	uint8_t  reserved[8];
+};
+_Static_assert(sizeof(struct nr_qos_options) == 32, "QoSOptions must be 32 bytes");
 
 struct nr_api {
 	void *so;
@@ -33,6 +50,12 @@ struct nr_api {
 	int  (*get_outputs)(void *, size_t *);
 	nr_size_fn input_size;
 	nr_size_fn output_size;
+	nr_size_fn input_padded_size;
+	nr_size_fn output_padded_size;
+	nr_rank_fn input_rank;
+	nr_dims_fn input_padded_dims;
+	nr_dims_fn output_padded_dims;
+	int  (*set_qos)(void *, const struct nr_qos_options *);
 	int  (*run)(void *, struct nr_request);
 };
 
@@ -44,7 +67,7 @@ static struct nr_api g_nr;
  *   1 = fd >= 0 with mmap buffer (no CPU sync in npud)
  *   0 = fd = -1 with mmap buffer + CPU DMA_BUF_IOCTL_SYNC fallback
  */
-int g_dmabuf_mode = -1;
+_Atomic int g_dmabuf_mode = -1;
 
 static int ensure_neuron_loaded(void)
 {
@@ -59,9 +82,15 @@ static int ensure_neuron_loaded(void)
 	g_nr.release     = must_sym(so, "NeuronRuntimeV2_release");
 	g_nr.get_inputs  = must_sym(so, "NeuronRuntimeV2_getInputNumber");
 	g_nr.get_outputs = must_sym(so, "NeuronRuntimeV2_getOutputNumber");
-	g_nr.input_size  = must_sym(so, "NeuronRuntimeV2_getInputSize");
-	g_nr.output_size = must_sym(so, "NeuronRuntimeV2_getOutputSize");
-	g_nr.run         = must_sym(so, "NeuronRuntimeV2_run");
+	g_nr.input_size         = must_sym(so, "NeuronRuntimeV2_getInputSize");
+	g_nr.output_size        = must_sym(so, "NeuronRuntimeV2_getOutputSize");
+	g_nr.input_padded_size  = dlsym(so, "NeuronRuntimeV2_getInputPaddedSize");
+	g_nr.output_padded_size = dlsym(so, "NeuronRuntimeV2_getOutputPaddedSize");
+	g_nr.input_rank         = dlsym(so, "NeuronRuntimeV2_getInputRank");
+	g_nr.input_padded_dims  = dlsym(so, "NeuronRuntimeV2_getInputPaddedDimensions");
+	g_nr.output_padded_dims = dlsym(so, "NeuronRuntimeV2_getOutputPaddedDimensions");
+	g_nr.set_qos            = dlsym(so, "NeuronRuntimeV2_setQoSOption");
+	g_nr.run                = must_sym(so, "NeuronRuntimeV2_run");
 	if (!g_nr.create || !g_nr.release || !g_nr.get_inputs ||
 	    !g_nr.get_outputs || !g_nr.input_size || !g_nr.output_size || !g_nr.run) {
 		dlclose(so);
@@ -73,7 +102,50 @@ static int ensure_neuron_loaded(void)
 	return 0;
 }
 
-int neuron_load_model(struct model_entry *m)
+static void apply_neuron_qos(void *rt, const struct npu_open_opts *opts)
+{
+	if (!opts || !g_nr.set_qos)
+		return;
+	struct nr_qos_options qos = {0};
+	qos.preference = (opts->flags & NPU_OPT_LOW_LATENCY) ? 2u : 0u;
+	switch (opts->priority) {
+	case NPU_PRIO_LOW:    qos.priority = 90u;  break;
+	case NPU_PRIO_MEDIUM: qos.priority = 100u; break;
+	case NPU_PRIO_HIGH:   qos.priority = 110u; break;
+	default:              qos.priority = 100u; break;
+	}
+	qos.boost_value = (opts->boost_hint >= 1 && opts->boost_hint <= 100)
+			  ? (uint8_t)opts->boost_hint : 100u;
+	qos.deadline = opts->exec_timeout_ms;
+	int qrc = g_nr.set_qos(rt, &qos);
+	if (qrc != 0)
+		fprintf(stderr, "npud: NeuronRuntimeV2_setQoSOption returned %d\n", qrc);
+}
+
+static void fill_nr_tensor_meta(void *rt, size_t idx, bool is_input,
+				struct npu_tensor_desc *desc)
+{
+	size_t padded = 0;
+	nr_size_fn psize = is_input ? g_nr.input_padded_size : g_nr.output_padded_size;
+	if (psize && psize(rt, idx, &padded) == 0 && padded > desc->bytes)
+		fprintf(stderr, "npud: %s[%zu] padded=%zu > logical=%" PRIu64 "\n",
+			is_input ? "in" : "out", idx, padded, desc->bytes);
+
+	uint32_t rank = 0;
+	if (is_input && g_nr.input_rank && g_nr.input_rank(rt, idx, &rank) == 0 &&
+	    rank > 0 && rank <= NPU_MAX_DIMS) {
+		desc->rank = rank;
+		if (g_nr.input_padded_dims) {
+			uint32_t dims[16] = {0};
+			if (g_nr.input_padded_dims(rt, idx, dims) == 0) {
+				for (uint32_t d = 0; d < rank; d++)
+					desc->dims[d] = dims[d];
+			}
+		}
+	}
+}
+
+int neuron_load_model(struct model_entry *m, const struct npu_open_opts *opts)
 {
 	if (ensure_neuron_loaded() != 0)
 		return NPU_ERR_BACKEND;
@@ -84,6 +156,7 @@ int neuron_load_model(struct model_entry *m)
 		fprintf(stderr, "npud: NeuronRuntimeV2_create(%s) failed (%d)\n", m->path, rc);
 		return NPU_ERR_BACKEND;
 	}
+	apply_neuron_qos(rt, opts);
 
 	size_t ni = 0, no = 0;
 	if (g_nr.get_inputs(rt, &ni) != 0 || g_nr.get_outputs(rt, &no) != 0 ||
@@ -101,6 +174,7 @@ int neuron_load_model(struct model_entry *m)
 		}
 		memset(&m->inputs[i], 0, sizeof(m->inputs[i]));
 		m->inputs[i].bytes = sz;
+		fill_nr_tensor_meta(rt, i, true, &m->inputs[i]);
 	}
 	for (size_t i = 0; i < no; i++) {
 		size_t sz = 0;
@@ -111,6 +185,7 @@ int neuron_load_model(struct model_entry *m)
 		}
 		memset(&m->outputs[i], 0, sizeof(m->outputs[i]));
 		m->outputs[i].bytes = sz;
+		fill_nr_tensor_meta(rt, i, false, &m->outputs[i]);
 	}
 
 	m->num_inputs = (uint32_t)ni;

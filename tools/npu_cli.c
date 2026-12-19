@@ -52,9 +52,19 @@ static int write_exact(const char *path, const void *buf, size_t len)
 static void usage(const char *prog)
 {
 	fprintf(stderr,
-		"Usage: %s [--sock PATH] list\n"
+		"Usage: %s [--sock PATH] caps\n"
 		"       %s [--sock PATH] info <model_id>\n"
-		"       %s [--sock PATH] run <model_id> --zeros | <in0.bin> [in1.bin ...]\n",
+		"       %s [--sock PATH] run <model_id> [options] --zeros | <in0.bin> [in1.bin ...]\n"
+		"Options for run:\n"
+		"  --deep-fusion          Enable TFLite deep operator fusion\n"
+		"  --low-latency          Enable TFLite low-latency mode\n"
+		"  --no-fp16              Disable FP16 relaxation for FP32 models\n"
+		"  --disallow-cpu         Disallow CPU fallback partition\n"
+		"  --priority low|medium|high\n"
+		"  --boost <1..100>       Set boost hint\n"
+		"  --warmup <N>           Warmup runs during compilation\n"
+		"  --cache-dir <PATH>     Absolute directory for TFLite compile cache\n"
+		"  --async                Submit via priority scheduler (npu_submit/npu_wait)\n",
 		prog, prog, prog);
 }
 
@@ -79,29 +89,104 @@ int main(int argc, char **argv)
 	}
 
 	int rc = 1;
-	if (!strcmp(cmd, "list")) {
-		char names[NPU_MAX_MODELS][NPU_MAX_NAME];
-		size_t count = 0;
-		int err = npu_list_models(ctx, names, NPU_MAX_MODELS, &count);
+	if (!strcmp(cmd, "caps")) {
+		struct npu_caps c;
+		int err = npu_get_caps(ctx, &c);
 		if (err != NPU_OK) {
-			fprintf(stderr, "npu_list_models: %s\n", npu_strerror(err));
+			fprintf(stderr, "npu_get_caps: %s\n", npu_strerror(err));
 			goto out;
 		}
-		for (size_t i = 0; i < count; i++)
-			printf("%s\n", names[i]);
+		printf("proto_version=%u\n"
+		       "backends=0x%x (dla=%d tflite=%d mvpu_cl=%d graph=%d edma=%d)\n"
+		       "flags=0x%x (dmabuf_direct=%d async_sched=%d open_fd=%d multi_opts=%d mvpu_batch=%d)\n"
+		       "mdla_cores=%u mvpu_cores=%u max_wg_size=%u max_io=%u max_models=%u\n",
+		       c.proto_version,
+		       c.backends,
+		       !!(c.backends & NPU_BACKEND_DLA),
+		       !!(c.backends & NPU_BACKEND_TFLITE),
+		       !!(c.backends & NPU_BACKEND_MVPU_CL),
+		       !!(c.backends & NPU_BACKEND_GRAPH),
+		       !!(c.backends & NPU_BACKEND_EDMA),
+		       c.flags,
+		       !!(c.flags & NPU_CAP_DMABUF_DIRECT),
+		       !!(c.flags & NPU_CAP_ASYNC_SCHED),
+		       !!(c.flags & NPU_CAP_OPEN_FD),
+		       !!(c.flags & NPU_CAP_MULTI_OPTS_CACHE),
+		       !!(c.flags & NPU_CAP_MVPU_BATCH),
+		       c.mdla_cores, c.mvpu_cores, c.max_wg_size, c.max_io, c.max_models);
 		rc = 0;
 		goto out;
 	}
-
 	if (idx >= argc) {
 		usage(argv[0]);
 		rc = 2;
 		goto out;
 	}
 	const char *model_id = argv[idx++];
-	npu_session *sess = npu_open(ctx, model_id);
+	struct npu_open_opts opts;
+	memset(&opts, 0, sizeof(opts));
+	int use_opts = 0;
+	int use_async = 0;
+	int zeros = 0;
+
+	if (!strcmp(cmd, "run")) {
+		while (idx < argc && argv[idx][0] == '-') {
+			if (!strcmp(argv[idx], "--zeros")) {
+				zeros = 1;
+				idx++;
+				break;
+			} else if (!strcmp(argv[idx], "--deep-fusion")) {
+				opts.flags |= NPU_OPT_DEEP_FUSION;
+				use_opts = 1;
+				idx++;
+			} else if (!strcmp(argv[idx], "--low-latency")) {
+				opts.flags |= NPU_OPT_LOW_LATENCY;
+				use_opts = 1;
+				idx++;
+			} else if (!strcmp(argv[idx], "--no-fp16")) {
+				opts.flags |= NPU_OPT_DISABLE_FP16;
+				use_opts = 1;
+				idx++;
+			} else if (!strcmp(argv[idx], "--disallow-cpu")) {
+				opts.flags |= NPU_OPT_DISALLOW_CPU;
+				use_opts = 1;
+				idx++;
+			} else if (!strcmp(argv[idx], "--priority") && idx + 1 < argc) {
+				const char *p = argv[idx + 1];
+				if (!strcmp(p, "low")) opts.priority = NPU_PRIO_LOW;
+				else if (!strcmp(p, "medium")) opts.priority = NPU_PRIO_MEDIUM;
+				else if (!strcmp(p, "high")) opts.priority = NPU_PRIO_HIGH;
+				else { usage(argv[0]); rc = 2; goto out; }
+				use_opts = 1;
+				idx += 2;
+			} else if (!strcmp(argv[idx], "--boost") && idx + 1 < argc) {
+				opts.boost_hint = (uint32_t)strtoul(argv[idx + 1], NULL, 10);
+				use_opts = 1;
+				idx += 2;
+			} else if (!strcmp(argv[idx], "--warmup") && idx + 1 < argc) {
+				opts.warmup_runs = (uint32_t)strtoul(argv[idx + 1], NULL, 10);
+				use_opts = 1;
+				idx += 2;
+			} else if (!strcmp(argv[idx], "--cache-dir") && idx + 1 < argc) {
+				strncpy(opts.cache_dir, argv[idx + 1], sizeof(opts.cache_dir) - 1);
+				use_opts = 1;
+				idx += 2;
+			} else if (!strcmp(argv[idx], "--async")) {
+				use_async = 1;
+				idx++;
+			} else {
+				fprintf(stderr, "Unknown option: %s\n", argv[idx]);
+				usage(argv[0]);
+				rc = 2;
+				goto out;
+			}
+		}
+	}
+
+	npu_session *sess = npu_open(ctx, model_id, use_opts ? &opts : NULL);
 	if (!sess) {
-		fprintf(stderr, "npu_open(%s) failed\n", model_id);
+		fprintf(stderr, "npu_open(%s) failed: %s\n",
+			model_id, npu_strerror(npu_last_error(ctx)));
 		goto out;
 	}
 	struct npu_model_info info;
@@ -123,9 +208,6 @@ int main(int argc, char **argv)
 		goto close_sess;
 	}
 
-	int zeros = (idx < argc && !strcmp(argv[idx], "--zeros"));
-	if (zeros)
-		idx++;
 	if (!zeros && (uint32_t)(argc - idx) != info.num_inputs) {
 		fprintf(stderr, "Expected %u input file(s)\n", info.num_inputs);
 		rc = 2;
@@ -168,9 +250,17 @@ int main(int argc, char **argv)
 	}
 
 	uint64_t exec_us = 0;
-	int err = npu_run(sess, in_fds, info.num_inputs, out_fds, info.num_outputs, &exec_us);
+	int err;
+	if (use_async) {
+		uint64_t jid = 0;
+		err = npu_submit(sess, in_fds, info.num_inputs, out_fds, info.num_outputs, &jid);
+		if (err == NPU_OK)
+			err = npu_wait(sess, jid, 30000, &exec_us);
+	} else {
+		err = npu_run(sess, in_fds, info.num_inputs, out_fds, info.num_outputs, &exec_us);
+	}
 	if (err != NPU_OK) {
-		fprintf(stderr, "npu_run: %s\n", npu_strerror(err));
+		fprintf(stderr, "inference failed: %s\n", npu_strerror(err));
 		goto free_fds;
 	}
 	printf("Inference completed in %.3f ms\n", (double)exec_us / 1000.0);

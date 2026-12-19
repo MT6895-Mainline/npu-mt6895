@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <unistd.h>
 
 #include "npud_internal.h"
 
@@ -17,14 +18,20 @@
  * libtflite_mtk.so rejects Neuron/NNAPI (requires >= 27). Delegate to libc
  * first and only supply Android 12 (API 31) when the property is missing.
  */
+static pthread_once_t property_once = PTHREAD_ONCE_INIT;
+static int (*real_property_get)(const char *, char *);
+
+static void resolve_property_get(void)
+{
+	real_property_get = dlsym(RTLD_NEXT, "__system_property_get");
+}
+
 __attribute__((visibility("default")))
 int __system_property_get(const char *name, char *value)
 {
-	static int (*real_fn)(const char *, char *);
-	if (!real_fn)
-		real_fn = dlsym(RTLD_NEXT, "__system_property_get");
-	if (real_fn) {
-		int rc = real_fn(name, value);
+	pthread_once(&property_once, resolve_property_get);
+	if (real_property_get) {
+		int rc = real_property_get(name, value);
 		if (rc > 0)
 			return rc;
 	}
@@ -52,6 +59,17 @@ struct tfl_api {
 	int  (*options_set_use_ahwb)(void *opt, bool enable);
 	int  (*options_set_use_ion)(void *opt, bool enable);
 	int  (*options_set_boost_hint)(void *opt, uint8_t boost);
+	int  (*options_set_boost_duration)(void *opt, uint32_t duration_ms);
+	int  (*options_set_deep_fusion)(void *opt, bool enable);
+	int  (*options_set_low_latency)(void *opt, bool enable);
+	int  (*options_set_exec_priority)(void *opt, int priority);
+	int  (*options_set_disallow_cpu)(void *opt, bool disallow);
+	int  (*options_set_cache_dir)(void *opt, const char *dir);
+	int  (*options_set_compile_opts)(void *opt, const char *opts);
+	int  (*options_set_warmup_runs)(void *opt, uint32_t runs);
+	int  (*options_set_max_exec_timeout)(void *opt, uint64_t timeout);
+	int  (*options_set_max_compile_timeout)(void *opt, uint64_t timeout);
+	int  (*options_set_max_partitions)(void *opt, int max_p);
 	void (*options_free)(void *opt);
 	int  (*create_adv)(void **tflite, const char *path, void *opt);
 	int  (*get_tensor_count)(void *tflite, int btype, int32_t *count);
@@ -87,6 +105,13 @@ static uint32_t map_tfl_dtype(int32_t tfl_type)
 	}
 }
 
+bool tflite_has_adapter(void)
+{
+	return access("/vendor/lib64/libneuron_adapter_mgvi.so", R_OK) == 0 ||
+	       access("/vendor/lib64/libneuron_adapter.so", R_OK) == 0 ||
+	       access("/vendor/lib64/libneuronusdk_adapter.mtk.so", R_OK) == 0;
+}
+
 static int ensure_tflite_loaded(void)
 {
 	if (g_tfl.so)
@@ -102,6 +127,18 @@ static int ensure_tflite_loaded(void)
 	g_tfl.options_set_use_ahwb   = must_sym(so, "ANeuroPilotTFLiteOptions_setUseAhwb");
 	g_tfl.options_set_use_ion    = must_sym(so, "ANeuroPilotTFLiteOptions_setUseIon");
 	g_tfl.options_set_boost_hint = must_sym(so, "ANeuroPilotTFLiteOptions_setBoostHint");
+	/* Optional advanced ANeuroPilotTFLiteOptions setters (verified on MT6895 libtflite_mtk.so). */
+	g_tfl.options_set_boost_duration    = dlsym(so, "ANeuroPilotTFLiteOptions_setBoostDuration");
+	g_tfl.options_set_deep_fusion       = dlsym(so, "ANeuroPilotTFLiteOptions_setDeepFusion");
+	g_tfl.options_set_low_latency       = dlsym(so, "ANeuroPilotTFLiteOptions_setLowLatency");
+	g_tfl.options_set_exec_priority     = dlsym(so, "ANeuroPilotTFLiteOptions_setExecutionPriority");
+	g_tfl.options_set_disallow_cpu      = dlsym(so, "ANeuroPilotTFLiteOptions_setDisallowNnApiCpu");
+	g_tfl.options_set_cache_dir         = dlsym(so, "ANeuroPilotTFLiteOptions_setCacheDir");
+	g_tfl.options_set_compile_opts      = dlsym(so, "ANeuroPilotTFLiteOptions_setCompileOptionByString");
+	g_tfl.options_set_warmup_runs       = dlsym(so, "ANeuroPilotTFLiteOptions_setWarmupRuns");
+	g_tfl.options_set_max_exec_timeout  = dlsym(so, "ANeuroPilotTFLiteOptions_setMaxExecutionTimeout");
+	g_tfl.options_set_max_compile_timeout = dlsym(so, "ANeuroPilotTFLiteOptions_setMaxCompilationTimeout");
+	g_tfl.options_set_max_partitions    = dlsym(so, "ANeuroPilotTFLiteOptions_setMaxNumberDelegatedPartitions");
 	g_tfl.options_free           = must_sym(so, "ANeuroPilotTFLiteOptions_free");
 	g_tfl.create_adv             = must_sym(so, "ANeuroPilotTFLite_createAdv");
 	g_tfl.get_tensor_count       = must_sym(so, "ANeuroPilotTFLite_getTensorCount");
@@ -158,8 +195,90 @@ static int fill_tfl_tensors(void *rt, int btype, uint32_t count,
 	return 0;
 }
 
-int tflite_load_model(struct model_entry *m)
+static bool is_safe_abs_path(const char *s, size_t max_len)
 {
+	if (!s[0] || !memchr(s, '\0', max_len))
+		return false;
+	return s[0] == '/' && !strstr(s, "..");
+}
+
+static void apply_tfl_options(void *opt, const struct npu_open_opts *opts,
+			      char cache_buf[128], char comp_buf[128])
+{
+	int accel = TFL_ACCEL_NEURON;
+	bool allow_fp16 = true;
+	uint8_t boost = 100;
+
+	if (opts) {
+		if (opts->accel_mode == NPU_ACCEL_CPU)
+			accel = TFL_ACCEL_CPU;
+		if (opts->flags & NPU_OPT_DISABLE_FP16)
+			allow_fp16 = false;
+		if (opts->boost_hint >= 1 && opts->boost_hint <= 100)
+			boost = (uint8_t)opts->boost_hint;
+	}
+
+	/* Clear default NNAPI flag (opt+0x2=1) before enabling Neuron mode (opt+0x6c=1). */
+	g_tfl.options_set_accel_mode(opt, TFL_ACCEL_CPU);
+	if (accel != TFL_ACCEL_CPU)
+		g_tfl.options_set_accel_mode(opt, accel);
+	g_tfl.options_set_allow_fp16(opt, allow_fp16);
+	g_tfl.options_set_use_ahwb(opt, false);
+	g_tfl.options_set_use_ion(opt, false);
+	g_tfl.options_set_boost_hint(opt, boost);
+
+	if (!opts)
+		return;
+	if ((opts->flags & NPU_OPT_DEEP_FUSION) && g_tfl.options_set_deep_fusion)
+		g_tfl.options_set_deep_fusion(opt, true);
+	if ((opts->flags & NPU_OPT_LOW_LATENCY) && g_tfl.options_set_low_latency)
+		g_tfl.options_set_low_latency(opt, true);
+	if ((opts->flags & NPU_OPT_DISALLOW_CPU) && g_tfl.options_set_disallow_cpu)
+		g_tfl.options_set_disallow_cpu(opt, true);
+	if (opts->boost_duration_ms && g_tfl.options_set_boost_duration)
+		g_tfl.options_set_boost_duration(opt, opts->boost_duration_ms);
+	if (opts->priority && g_tfl.options_set_exec_priority) {
+		int p = 0;
+		switch (opts->priority) {
+		case NPU_PRIO_LOW:    p = 90;  break;
+		case NPU_PRIO_MEDIUM: p = 100; break;
+		case NPU_PRIO_HIGH:   p = 110; break;
+		default:              p = 0;   break;
+		}
+		if (p)
+			g_tfl.options_set_exec_priority(opt, p);
+	}
+	if (opts->warmup_runs && g_tfl.options_set_warmup_runs)
+		g_tfl.options_set_warmup_runs(opt, opts->warmup_runs);
+	if (opts->exec_timeout_ms && g_tfl.options_set_max_exec_timeout)
+		g_tfl.options_set_max_exec_timeout(opt, (uint64_t)opts->exec_timeout_ms * 1000000ULL);
+	if (opts->compile_timeout_ms && g_tfl.options_set_max_compile_timeout)
+		g_tfl.options_set_max_compile_timeout(opt, (uint64_t)opts->compile_timeout_ms * 1000000ULL);
+	if (opts->max_partitions && g_tfl.options_set_max_partitions)
+		g_tfl.options_set_max_partitions(opt, (int)opts->max_partitions);
+	/* setCacheDir / setCompileOptionByString store raw pointers; keep buffers alive until createAdv returns. */
+	if (opts->cache_dir[0] && g_tfl.options_set_cache_dir &&
+	    is_safe_abs_path(opts->cache_dir, sizeof(opts->cache_dir))) {
+		memcpy(cache_buf, opts->cache_dir, sizeof(opts->cache_dir));
+		cache_buf[127] = '\0';
+		g_tfl.options_set_cache_dir(opt, cache_buf);
+	}
+	if (opts->compile_opts[0] && g_tfl.options_set_compile_opts &&
+	    memchr(opts->compile_opts, '\0', sizeof(opts->compile_opts))) {
+		memcpy(comp_buf, opts->compile_opts, sizeof(opts->compile_opts));
+		comp_buf[127] = '\0';
+		g_tfl.options_set_compile_opts(opt, comp_buf);
+	}
+}
+
+int tflite_load_model(struct model_entry *m, const struct npu_open_opts *opts)
+{
+	/* Without the adapter the stock delegate falls back to Android NNAPI,
+	 * which is absent in our chroot and crashes during createAdv. */
+	if ((!opts || opts->accel_mode != NPU_ACCEL_CPU) && !tflite_has_adapter()) {
+		fprintf(stderr, "npud: missing TFLite Neuron adapter\n");
+		return NPU_ERR_BACKEND;
+	}
 	if (ensure_tflite_loaded() != 0)
 		return NPU_ERR_BACKEND;
 
@@ -168,13 +287,9 @@ int tflite_load_model(struct model_entry *m)
 		fprintf(stderr, "npud: ANeuroPilotTFLiteOptions_create failed\n");
 		return NPU_ERR_BACKEND;
 	}
-	/* Clear default NNAPI flag (opt+0x2=1) before enabling Neuron mode (opt+0x6c=1). */
-	g_tfl.options_set_accel_mode(opt, TFL_ACCEL_CPU);
-	g_tfl.options_set_accel_mode(opt, TFL_ACCEL_NEURON);
-	g_tfl.options_set_allow_fp16(opt, true);
-	g_tfl.options_set_use_ahwb(opt, false);
-	g_tfl.options_set_use_ion(opt, false);
-	g_tfl.options_set_boost_hint(opt, 100);
+	char cache_buf[128] = {0};
+	char comp_buf[128] = {0};
+	apply_tfl_options(opt, opts, cache_buf, comp_buf);
 
 	void *rt = NULL;
 	int rc = g_tfl.create_adv(&rt, m->path, opt);
