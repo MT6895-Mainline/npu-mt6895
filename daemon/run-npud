@@ -1,0 +1,34 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Launch npud inside a zero-copy bionic namespace via rubens-bionic-run.
+set -euo pipefail
+dir=$(dirname "$(realpath "$0")")
+bionic_run=${RUBENS_BIONIC_RUN:-/mnt/sysmod/glue/scripts/rubens-bionic-run}
+if [[ -n ${NPU_MODELS_CONF:-} ]]; then
+    models=$NPU_MODELS_CONF
+elif [[ -f /etc/npu-mt6895/models.conf ]]; then
+    models=/etc/npu-mt6895/models.conf
+else
+    models=/mnt/sysmod/glue/npu-mt6895/models.conf
+fi
+[[ -x $bionic_run ]] || { echo "Missing $bionic_run" >&2; exit 1; }
+[[ -f $models ]] || { echo "Missing models manifest: $models" >&2; exit 1; }
+
+args=(
+    --vendor-lib libapu_mdw.so
+    --vendor-lib libapu_mdw_batch.so
+    --vendor-lib mt6895/libneuron_runtime.5.so
+    --dev apusys
+    --dev dma_heap
+    --bind "$models:/etc/npu-mt6895/models.conf:ro"
+)
+
+# Expose any read-only vendor model directory referenced in the manifest.
+if grep -q '/vendor/etc/camera/' "$models"; then
+    args+=(--vendor-dir etc/camera)
+fi
+if grep -q '/vendor/data/model/' "$models"; then
+    args+=(--vendor-dir data/model)
+fi
+
+exec "$bionic_run" "${args[@]}" -- "$dir/npud" --models /etc/npu-mt6895/models.conf "$@"
