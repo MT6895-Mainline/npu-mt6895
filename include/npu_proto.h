@@ -12,14 +12,32 @@
 #define NPU_MAX_MODELS       32u
 #define NPU_MAX_DIMS         8u
 #define NPU_MAX_TENSOR_BYTES (256u * 1024u * 1024u)
+#define NPU_CL_MAX_SRC       (64u * 1024u)
+#define NPU_CL_MAX_SCALARS   8u
+#define NPU_STREAM_RUBENS_NR "rubens-preview-nr"
+
+/* Buffer direction bits in npu_cl_launch.buf_modes (2 bits per buffer). */
+#define NPU_CL_BUF_READ      1u
+#define NPU_CL_BUF_WRITE     2u
+#define NPU_CL_BUF_RW        3u
+
+/* Fixed Rubens camera preview denoising geometry (NV12 Y + deinterleaved UV). */
+#define NPU_NR_PITCH         1664u
+#define NPU_NR_HEIGHT        1200u
+#define NPU_NR_ROWS          (NPU_NR_HEIGHT + NPU_NR_HEIGHT / 2u + 4u)
+#define NPU_NR_BYTES         (NPU_NR_PITCH * NPU_NR_ROWS)
 
 enum npu_msg_type {
-	NPU_MSG_LIST  = 1,
-	NPU_MSG_OPEN  = 2,
-	NPU_MSG_INFO  = 3,
-	NPU_MSG_ALLOC = 4,
-	NPU_MSG_RUN   = 5,
-	NPU_MSG_CLOSE = 6,
+	NPU_MSG_LIST        = 1,
+	NPU_MSG_OPEN        = 2,
+	NPU_MSG_INFO        = 3,
+	NPU_MSG_ALLOC       = 4,
+	NPU_MSG_RUN         = 5,
+	NPU_MSG_CLOSE       = 6,
+	NPU_MSG_STREAM_OPEN = 7, /* Returns session_id + 2 persistent DMA-BUF fds (in, out) */
+	NPU_MSG_STREAM_RUN  = 8, /* Runs bound stream session without passing fds */
+	NPU_MSG_CL_BUILD    = 9, /* Compiles OpenCL C source fd into MVPU kernel session */
+	NPU_MSG_CL_RUN      = 10,/* Launches MVPU OpenCL kernel session with DMA-BUF args */
 };
 
 enum npu_status {
@@ -65,17 +83,32 @@ struct npu_tensor_desc {
 	uint32_t reserved;
 };
 
+struct npu_cl_launch {
+	uint32_t gsz[3];                      /* Global work size (1D/2D/3D) */
+	uint32_t scalars[NPU_CL_MAX_SCALARS]; /* Trailing 32-bit scalar kernel args */
+	uint32_t buf_modes;                   /* 2 bits per buffer fd (NPU_CL_BUF_*) */
+	uint32_t reserved[3];
+};
+
 struct npu_req {
 	uint32_t magic;
 	uint32_t version;
 	uint32_t type;       /* enum npu_msg_type */
-	uint32_t flags;
+	uint32_t flags;      /* For CL_RUN: work_dim (1..3) */
 	uint64_t session_id;
-	uint64_t alloc_bytes;
-	uint32_t num_inputs;
-	uint32_t num_outputs;
-	char     model_id[NPU_MAX_NAME];
+	uint64_t alloc_bytes;/* For CL_BUILD: source length; for CL_RUN: arg order ignored */
+	uint32_t num_inputs; /* For CL_RUN: buffer arg count */
+	uint32_t num_outputs;/* For CL_RUN: 32-bit scalar arg count */
+	union {
+		char model_id[NPU_MAX_NAME];
+		struct npu_cl_launch cl;
+	};
 };
+
+_Static_assert(sizeof(struct npu_cl_launch) <= NPU_MAX_NAME,
+	       "npu_cl_launch must fit inside model_id slot");
+_Static_assert(sizeof(struct npu_req) == 104,
+	       "npu_req wire size must stay ABI-compatible");
 
 struct npu_resp_list {
 	uint32_t count;

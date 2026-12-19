@@ -160,6 +160,128 @@ int main(int argc, char **argv)
 	}
 
 	npu_close(s1);
+
+	/* Unified stream backend check ("rubens-preview-nr" via Neuron Adapter). */
+	int nr_in = -1, nr_out = -1;
+	npu_session *nr = npu_stream_open(c1, NPU_STREAM_RUBENS_NR, &nr_in, &nr_out);
+	if (!nr || nr_in < 0 || nr_out < 0) {
+		fprintf(stderr, "FAIL: stream_open %s\n", NPU_STREAM_RUBENS_NR);
+		fails++;
+	} else {
+		uint8_t *pi = mmap(NULL, NPU_NR_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, nr_in, 0);
+		uint8_t *po = mmap(NULL, NPU_NR_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, nr_out, 0);
+		if (pi == MAP_FAILED || po == MAP_FAILED) {
+			fprintf(stderr, "FAIL: mmap stream buffers\n");
+			fails++;
+		} else {
+			dmabuf_sync(nr_in, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+			memset(pi, 100, NPU_NR_BYTES);
+			dmabuf_sync(nr_in, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+			uint64_t nr_us = 0, last_us = 0;
+			int stream_ok = 1;
+			for (int i = 0; i < 6; i++) {
+				if (npu_stream_run(nr, &last_us) != NPU_OK) {
+					fprintf(stderr, "FAIL: stream_run iter %d\n", i);
+					stream_ok = 0;
+					break;
+				}
+				nr_us = last_us;
+			}
+			if (stream_ok) {
+				dmabuf_sync(nr_out, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+				int center = po[100 * NPU_NR_PITCH + 100];
+				dmabuf_sync(nr_out, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+				if (center < 99 || center > 101) {
+					fprintf(stderr, "FAIL: stream DC gain mismatch: got %d expected ~100\n", center);
+					fails++;
+				} else {
+					printf("PASS: stream %s DC=%d last=%" PRIu64 " us\n",
+					       NPU_STREAM_RUBENS_NR, center, nr_us);
+				}
+			} else {
+				fails++;
+			}
+			munmap(pi, NPU_NR_BYTES);
+			munmap(po, NPU_NR_BYTES);
+		}
+		close(nr_in);
+		close(nr_out);
+		npu_close(nr);
+	}
+
+	/* MVPU OpenCL 1.2 backend check via unified npud. */
+	const char *cl_src =
+		"__kernel void vec_mix(__global const int *a, __global const int *b,\n"
+		"                      __global int *out, int bias, int n) {\n"
+		"    int i = get_global_id(0);\n"
+		"    if (i < n) {\n"
+		"        int av = a[i];\n"
+		"        int bv = b[i];\n"
+		"        out[i] = av * 7 + bv - (av ^ (bv << 1)) + bias;\n"
+		"    }\n"
+		"}\n";
+	npu_session *cl = npu_cl_build(c1, "vec_mix", cl_src);
+	if (!cl) {
+		fprintf(stderr, "FAIL: npu_cl_build vec_mix\n");
+		fails++;
+	} else {
+		const int n = 16384, bias = 137;
+		size_t bytes = (size_t)n * sizeof(int32_t);
+		int fds[3] = { -1, -1, -1 };
+		if (npu_alloc_dmabuf(c1, bytes, &fds[0]) != NPU_OK ||
+		    npu_alloc_dmabuf(c1, bytes, &fds[1]) != NPU_OK ||
+		    npu_alloc_dmabuf(c1, bytes, &fds[2]) != NPU_OK) {
+			fprintf(stderr, "FAIL: alloc CL buffers\n");
+			fails++;
+		} else {
+			int32_t *a = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds[0], 0);
+			int32_t *b = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds[1], 0);
+			int32_t *o = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fds[2], 0);
+			dmabuf_sync(fds[0], DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+			dmabuf_sync(fds[1], DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+			for (int i = 0; i < n; i++) {
+				a[i] = (int32_t)((i * 2654435761u) & 0x7fff);
+				b[i] = (int32_t)(((i * 1597334677u) ^ 0x5a5a) & 0x7fff);
+			}
+			dmabuf_sync(fds[0], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+			dmabuf_sync(fds[1], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+			uint32_t gsz[3] = { (uint32_t)n, 1, 1 };
+			uint32_t scalars[2] = { (uint32_t)bias, (uint32_t)n };
+			uint32_t modes = (NPU_CL_BUF_READ << 0) | (NPU_CL_BUF_READ << 2) | (NPU_CL_BUF_WRITE << 4);
+			uint64_t cl_us = 0;
+			int rc = npu_cl_run(cl, 1, gsz, fds, 3, modes, scalars, 2, &cl_us);
+			if (rc != NPU_OK) {
+				fprintf(stderr, "FAIL: npu_cl_run: %s\n", npu_strerror(rc));
+				fails++;
+			} else {
+				int mm = 0;
+				dmabuf_sync(fds[2], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+				for (int i = 0; i < n; i++) {
+					int32_t av = (int32_t)((i * 2654435761u) & 0x7fff);
+					int32_t bv = (int32_t)(((i * 1597334677u) ^ 0x5a5a) & 0x7fff);
+					int32_t exp = av * 7 + bv - (av ^ (bv << 1)) + bias;
+					if (o[i] != exp)
+						mm++;
+				}
+				dmabuf_sync(fds[2], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+				if (mm) {
+					fprintf(stderr, "FAIL: MVPU vec_mix mismatches=%d\n", mm);
+					fails++;
+				} else {
+					printf("PASS: MVPU OpenCL vec_mix n=%d exec=%" PRIu64 " us (0 mismatches)\n",
+					       n, cl_us);
+				}
+			}
+			munmap(a, bytes);
+			munmap(b, bytes);
+			munmap(o, bytes);
+		}
+		for (int i = 0; i < 3; i++)
+			if (fds[i] >= 0)
+				close(fds[i]);
+		npu_close(cl);
+	}
+
 	npu_disconnect(c1);
 	printf("TEST %s (fails=%d)\n", fails ? "FAIL" : "PASS", fails);
 	return fails ? 1 : 0;

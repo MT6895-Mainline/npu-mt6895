@@ -14,21 +14,49 @@ fi
 [[ -x $bionic_run ]] || { echo "Missing $bionic_run" >&2; exit 1; }
 [[ -f $models ]] || { echo "Missing models manifest: $models" >&2; exit 1; }
 
-args=(
-    --vendor-lib libapu_mdw.so
-    --vendor-lib libapu_mdw_batch.so
-    --vendor-lib mt6895/libneuron_runtime.5.so
+default_libs="libapu_mdw.so libapu_mdw_batch.so mt6895/libneuron_runtime.5.so libneuron_adapter_mgvi.so libcmdl.so libged.so libgralloc_extra.so"
+mvpu_libs=(
+    libmvpu_runtime.so libmvpu_runtime_pub.so
+    libmvpu_config_data.so libmvpu_config.so
+    libmvpu_engine.so libmvpu_engine_pub.so
+    libmvpu_pattern.so libmvpu_pattern_pub.so
+    libmvpuop_mtk_cv.so libmvpuop_mtk_nn.so
+    libmvpu_cic_ci_compiler.so libmvpu_clc_cl_compiler.so
+    libmvpu_clc_mvpu_debuginfo.so libmvpu_clc_mvpu_elf.so
+    libmvpu_clc_mvpu_utility.so libmvpu_clc_vpu_isa.so
+    libion_mtk.so libion_ulit.so libladder.so
+)
+read -ra vendor_libs <<< "${NPU_VENDOR_LIBS:-$default_libs}"
+
+args=()
+for lib in "${vendor_libs[@]}"; do
+    args+=(--vendor-lib "$lib")
+done
+if [[ -z ${NPU_VENDOR_LIBS:-} && ${NPU_ENABLE_MVPU:-1} == 1 ]]; then
+    for lib in "${mvpu_libs[@]}"; do
+        if [[ -e /run/rubens-vendor/lib64/$lib ]]; then
+            args+=(--vendor-lib "$lib")
+        fi
+    done
+fi
+args+=(
     --dev apusys
     --dev dma_heap
     --bind "$models:/etc/npu-mt6895/models.conf:ro"
 )
 
-# Expose any read-only vendor model directory referenced in the manifest.
-if grep -q '/vendor/etc/camera/' "$models"; then
-    args+=(--vendor-dir etc/camera)
-fi
-if grep -q '/vendor/data/model/' "$models"; then
-    args+=(--vendor-dir data/model)
-fi
+# Auto-derive unique read-only /vendor/<dir> bind mounts from models.conf.
+declare -A seen_dirs=()
+while read -r id mpath _; do
+    [[ -z ${id:-} || $id == \#* || -z ${mpath:-} ]] && continue
+    if [[ $mpath == /vendor/* ]]; then
+        rel=${mpath#/vendor/}
+        rel=$(dirname "$rel")
+        if [[ $rel != . && $rel != *..* && -z ${seen_dirs[$rel]:-} ]]; then
+            seen_dirs[$rel]=1
+            args+=(--vendor-dir "$rel")
+        fi
+    fi
+done < "$models"
 
 exec "$bionic_run" "${args[@]}" -- "$dir/npud" --models /etc/npu-mt6895/models.conf "$@"
