@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -32,6 +33,7 @@ int npu_last_error(const npu_ctx *ctx)
 struct npu_session {
 	npu_ctx *ctx;
 	uint64_t id;
+	uint64_t pending;
 	uint32_t num_inputs;
 	uint32_t num_outputs;
 };
@@ -77,7 +79,7 @@ static int xfer(int sfd, const struct npu_req *req, const int *tx_fds, size_t tx
 	if (n <= 0)
 		return NPU_ERR_IO;
 
-	/* ALLOC is the only reply with a descriptor. Drain SCM_RIGHTS even
+	/* ALLOC and SUBMIT may return one descriptor. Drain SCM_RIGHTS even
 	 * on a truncated or malformed packet so no descriptors leak. */
 	int fd = -1;
 	size_t got = 0;
@@ -135,6 +137,30 @@ npu_ctx *npu_connect(const char *sock_path)
 		errno = saved;
 		return NULL;
 	}
+	struct pollfd ready = { .fd = fd, .events = POLLIN };
+	int rc;
+	do {
+		rc = poll(&ready, 1, 5000);
+	} while (rc < 0 && errno == EINTR);
+	if (rc <= 0) {
+		int saved = rc == 0 ? ETIMEDOUT : errno;
+		close(fd);
+		errno = saved;
+		return NULL;
+	}
+	struct npu_greeting hello;
+	ssize_t n;
+	do {
+		n = recv(fd, &hello, sizeof(hello), MSG_TRUNC | MSG_DONTWAIT);
+	} while (n < 0 && errno == EINTR);
+	if (n != sizeof(hello) || hello.magic != NPU_PROTO_MAGIC ||
+	    hello.version != NPU_PROTO_VERSION || hello.status != NPU_OK) {
+		int busy = n == sizeof(hello) && hello.magic == NPU_PROTO_MAGIC &&
+			   hello.version == NPU_PROTO_VERSION && hello.status == NPU_ERR_BUSY;
+		close(fd);
+		errno = busy ? EBUSY : EPROTO;
+		return NULL;
+	}
 	npu_ctx *ctx = calloc(1, sizeof(*ctx));
 	if (!ctx) {
 		close(fd);
@@ -190,6 +216,7 @@ static npu_session *open_session(npu_ctx *ctx, const struct npu_req *req,
 	}
 	sess->ctx = ctx;
 	sess->id = info->session_id;
+	sess->pending = 0;
 	sess->num_inputs = info->num_inputs;
 	sess->num_outputs = info->num_outputs;
 	return sess;
@@ -235,9 +262,9 @@ npu_session *npu_open_fd(npu_ctx *ctx, int model_fd, uint32_t format,
 }
 
 npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
-				 int enable_cache)
+				 const struct npu_open_opts *opts)
 {
-	if (!ctx || !json || !len) {
+	if (!ctx || !json || !len || (opts && npu_validate_opts(opts))) {
 		set_err(ctx, NPU_ERR_PROTO);
 		errno = EINVAL;
 		return NULL;
@@ -261,42 +288,18 @@ npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
 	}
 	struct npu_req req;
 	init_req(&req, NPU_MSG_GRAPH_OPEN);
-	req.flags = enable_cache ? 1u : 0u;
+	if (opts) {
+		req.flags = sizeof(req.opts);
+		npu_encode_opts(&req.opts, opts);
+	}
 	req.alloc_bytes = len;
 	npu_session *sess = open_session(ctx, &req, &mfd, 1);
 	close(mfd);
 	return sess;
 }
 
-int npu_cl_batch_run(npu_session *sess, uint32_t work_dim, const uint32_t gsz[3],
-		     const int *buf_fds, size_t num_bufs, uint32_t buf_modes,
-		     const uint32_t *scalars, size_t num_scalars,
-		     uint32_t repeat, uint64_t *out_exec_us)
-{
-	if (!sess || !gsz || work_dim < 1 || work_dim > 3 || repeat > 255 ||
-	    num_bufs > NPU_MAX_IO || (num_bufs && !buf_fds) ||
-	    num_scalars > NPU_CL_MAX_SCALARS || (num_scalars && !scalars))
-		return sess ? set_err(sess->ctx, NPU_ERR_PROTO) : NPU_ERR_PROTO;
-	struct npu_req req;
-	struct npu_resp resp;
-	init_req(&req, NPU_MSG_CL_BATCH_RUN);
-	req.session_id = sess->id;
-	req.flags = work_dim | ((repeat ? repeat : 1u) << 8);
-	req.num_inputs = (uint32_t)num_bufs;
-	req.num_outputs = (uint32_t)num_scalars;
-	for (uint32_t i = 0; i < work_dim; i++)
-		req.cl.gsz[i] = gsz[i];
-	req.cl.buf_modes = buf_modes;
-	for (size_t i = 0; i < num_scalars; i++)
-		req.cl.scalars[i] = scalars[i];
-	int rc = xfer(sess->ctx->fd, &req, buf_fds, num_bufs, &resp, NULL);
-	if (rc == NPU_OK && out_exec_us)
-		*out_exec_us = resp.exec_us;
-	return set_err(sess->ctx, rc);
-}
-
 int npu_edma_run(npu_ctx *ctx, int src_fd, int dst_fd,
-		 const struct npu_edma_desc *desc, uint64_t *out_exec_us)
+		 const struct npu_edma_desc *desc, struct npu_profile *profile)
 {
 	if (!ctx || src_fd < 0 || dst_fd < 0 || !desc)
 		return set_err(ctx, NPU_ERR_PROTO);
@@ -306,8 +309,8 @@ int npu_edma_run(npu_ctx *ctx, int src_fd, int dst_fd,
 	init_req(&req, NPU_MSG_EDMA_RUN);
 	req.edma = *desc;
 	int rc = xfer(ctx->fd, &req, fds, 2, &resp, NULL);
-	if (rc == NPU_OK && out_exec_us)
-		*out_exec_us = resp.exec_us;
+	if (rc == NPU_OK && profile)
+		*profile = resp.profile;
 	return set_err(ctx, rc);
 }
 
@@ -343,6 +346,12 @@ int npu_get_info(const npu_session *sess, struct npu_model_info *info)
 	info->num_inputs = src->num_inputs;
 	info->num_outputs = src->num_outputs;
 	info->dmabuf_mode = src->dmabuf_mode;
+	info->backend = src->backend;
+	info->options.requested = src->requested;
+	info->options.applied = src->applied;
+	info->options.ignored = src->ignored;
+	info->options.vendor_priority = src->vendor_priority;
+	npu_decode_opts(&info->options.effective, &src->effective);
 	memcpy(info->inputs, src->inputs, sizeof(info->inputs));
 	memcpy(info->outputs, src->outputs, sizeof(info->outputs));
 	return set_err(sess->ctx, NPU_OK);
@@ -402,37 +411,51 @@ npu_session *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *sou
 	return sess;
 }
 
-int npu_cl_run(npu_session *sess, uint32_t work_dim, const uint32_t gsz[3],
-	       const int *buf_fds, size_t num_bufs, uint32_t buf_modes,
-	       const uint32_t *scalars, size_t num_scalars, uint64_t *out_exec_us)
+int npu_cl_run(npu_session *sess, const struct npu_cl_launch_desc *desc,
+	       struct npu_profile *profile)
 {
-	if (!sess || !gsz || work_dim < 1 || work_dim > 3 ||
-	    num_bufs > NPU_MAX_IO || (num_bufs && !buf_fds) ||
-	    num_scalars > NPU_CL_MAX_SCALARS || (num_scalars && !scalars))
+	if (!sess || !desc || !desc->work_dim || desc->work_dim > 3 ||
+	    desc->num_buffers > NPU_MAX_IO || desc->num_scalars > NPU_CL_MAX_SCALARS ||
+	    desc->repeat > 255)
 		return sess ? set_err(sess->ctx, NPU_ERR_PROTO) : NPU_ERR_PROTO;
 	struct npu_req req;
 	struct npu_resp resp;
+	int fds[NPU_MAX_IO];
 	init_req(&req, NPU_MSG_CL_RUN);
 	req.session_id = sess->id;
-	req.flags = work_dim;
-	req.num_inputs = (uint32_t)num_bufs;
-	req.num_outputs = (uint32_t)num_scalars;
-	for (uint32_t i = 0; i < work_dim; i++)
-		req.cl.gsz[i] = gsz[i];
-	req.cl.buf_modes = buf_modes;
-	for (size_t i = 0; i < num_scalars; i++)
-		req.cl.scalars[i] = scalars[i];
-	int rc = xfer(sess->ctx->fd, &req, buf_fds, num_bufs, &resp, NULL);
-	if (rc == NPU_OK && out_exec_us)
-		*out_exec_us = resp.exec_us;
+	req.flags = desc->work_dim;
+	req.num_inputs = desc->num_buffers;
+	req.num_outputs = desc->num_scalars;
+	req.cl.repeat = desc->repeat ? desc->repeat : 1;
+	for (uint32_t i = 0; i < desc->work_dim; i++) {
+		if (!desc->gsz[i])
+			return set_err(sess->ctx, NPU_ERR_PROTO);
+		req.cl.gsz[i] = desc->gsz[i];
+	}
+	for (uint32_t i = 0; i < desc->num_buffers; i++) {
+		const struct npu_cl_buffer_arg *b = &desc->buffers[i];
+		if (b->fd < 0 || b->mode < NPU_CL_BUF_READ || b->mode > NPU_CL_BUF_RW)
+			return set_err(sess->ctx, NPU_ERR_PROTO);
+		fds[i] = b->fd;
+		req.cl.buf_modes |= b->mode << (2 * i);
+	}
+	memcpy(req.cl.scalars, desc->scalars, sizeof(uint32_t) * desc->num_scalars);
+	int rc = xfer(sess->ctx->fd, &req, fds, desc->num_buffers, &resp, NULL);
+	if (rc == NPU_OK && profile)
+		*profile = resp.profile;
 	return set_err(sess->ctx, rc);
 }
 
 static int inference(npu_session *sess, uint32_t type, const int *in_fds, size_t num_in,
-		     const int *out_fds, size_t num_out, uint64_t *result)
+		     const int *out_fds, size_t num_out, struct npu_profile *profile,
+		     uint64_t *job_id, int *event_fd)
 {
-	if (!sess || !in_fds || !out_fds || (type == NPU_MSG_SUBMIT && !result))
+	if (event_fd)
+		*event_fd = -1;
+	if (!sess || !in_fds || !out_fds || (type == NPU_MSG_SUBMIT && !job_id))
 		return sess ? set_err(sess->ctx, NPU_ERR_PROTO) : NPU_ERR_PROTO;
+	if (type == NPU_MSG_RUN && sess->pending)
+		return set_err(sess->ctx, NPU_ERR_BUSY);
 	if (num_in != sess->num_inputs || num_out != sess->num_outputs)
 		return set_err(sess->ctx, NPU_ERR_FDS);
 
@@ -448,26 +471,37 @@ static int inference(npu_session *sess, uint32_t type, const int *in_fds, size_t
 	req.session_id = sess->id;
 	req.num_inputs = (uint32_t)num_in;
 	req.num_outputs = (uint32_t)num_out;
-	int rc = xfer(sess->ctx->fd, &req, fds, num_in + num_out, &resp, NULL);
-	if (rc == NPU_OK && result)
-		*result = type == NPU_MSG_SUBMIT ? resp.job_id : resp.exec_us;
+	req.flags = event_fd != NULL;
+	int rc = xfer(sess->ctx->fd, &req, fds, num_in + num_out, &resp, event_fd);
+	if (rc == NPU_ERR_TIMEOUT && type == NPU_MSG_RUN)
+		sess->pending = resp.job_id;
+	if (rc == NPU_OK && job_id)
+		*job_id = resp.job_id;
+	if (rc == NPU_OK && profile)
+		*profile = resp.profile;
 	return set_err(sess->ctx, rc);
 }
 
 int npu_run(npu_session *sess, const int *in_fds, size_t num_in,
-	    const int *out_fds, size_t num_out, uint64_t *out_exec_us)
+	    const int *out_fds, size_t num_out, struct npu_profile *profile)
 {
-	return inference(sess, NPU_MSG_RUN, in_fds, num_in, out_fds, num_out, out_exec_us);
+	return inference(sess, NPU_MSG_RUN, in_fds, num_in, out_fds, num_out, profile, NULL, NULL);
+}
+
+uint64_t npu_pending_job(const npu_session *sess)
+{
+	return sess ? sess->pending : 0;
 }
 
 int npu_submit(npu_session *sess, const int *in_fds, size_t num_in,
-	       const int *out_fds, size_t num_out, uint64_t *out_job_id)
+	       const int *out_fds, size_t num_out, uint64_t *out_job_id,
+	       int *out_event_fd)
 {
-	return inference(sess, NPU_MSG_SUBMIT, in_fds, num_in, out_fds, num_out, out_job_id);
+	return inference(sess, NPU_MSG_SUBMIT, in_fds, num_in, out_fds, num_out, NULL, out_job_id, out_event_fd);
 }
 
 int npu_wait(npu_session *sess, uint64_t job_id, int timeout_ms,
-	     uint64_t *out_exec_us)
+	     struct npu_profile *profile)
 {
 	if (!sess || !job_id)
 		return sess ? set_err(sess->ctx, NPU_ERR_PROTO) : NPU_ERR_PROTO;
@@ -479,9 +513,23 @@ int npu_wait(npu_session *sess, uint64_t job_id, int timeout_ms,
 	req.flags = timeout_ms < 0 ? 1u : 0u;
 	req.alloc_bytes = timeout_ms < 0 ? 0u : (uint64_t)(uint32_t)timeout_ms;
 	int rc = xfer(sess->ctx->fd, &req, NULL, 0, &resp, NULL);
-	if (rc == NPU_OK && out_exec_us)
-		*out_exec_us = resp.exec_us;
+	if (job_id == sess->pending && rc != NPU_ERR_TIMEOUT && rc != NPU_ERR_IO)
+		sess->pending = 0;
+	if (rc == NPU_OK && profile)
+		*profile = resp.profile;
 	return set_err(sess->ctx, rc);
+}
+
+int npu_cancel(npu_session *sess, uint64_t job_id)
+{
+	if (!sess || !job_id)
+		return sess ? set_err(sess->ctx, NPU_ERR_PROTO) : NPU_ERR_PROTO;
+	struct npu_req req;
+	struct npu_resp resp;
+	init_req(&req, NPU_MSG_CANCEL);
+	req.session_id = sess->id;
+	req.job_id = job_id;
+	return set_err(sess->ctx, xfer(sess->ctx->fd, &req, NULL, 0, &resp, NULL));
 }
 
 const char *npu_strerror(int err)
@@ -498,6 +546,10 @@ const char *npu_strerror(int err)
 	case NPU_ERR_LIMIT:           return "limit reached";
 	case NPU_ERR_IO:              return "socket or memory I/O error";
 	case NPU_ERR_TIMEOUT:         return "operation timed out";
+	case NPU_ERR_UNSUPPORTED:     return "unsupported setting or operation";
+	case NPU_ERR_CANCELED:        return "job canceled";
+	case NPU_ERR_EXPIRED:         return "job expired before execution";
+	case NPU_ERR_ALREADY_DONE:    return "job already completed";
 	default:                      return "unknown error";
 	}
 }

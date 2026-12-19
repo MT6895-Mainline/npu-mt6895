@@ -38,8 +38,8 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 	int in_fd = -1, out_fd = -1;
 	size_t in_sz = (size_t)info->inputs[0].bytes;
 	size_t out_sz = (size_t)info->outputs[0].bytes;
-	if (npu_alloc_dmabuf(ctx, in_sz, &in_fd) != NPU_OK ||
-	    npu_alloc_dmabuf(ctx, out_sz, &out_fd) != NPU_OK)
+	if (npu_alloc_dmabuf(ctx, npu_tensor_storage_bytes(&info->inputs[0]), &in_fd) != NPU_OK ||
+	    npu_alloc_dmabuf(ctx, npu_tensor_storage_bytes(&info->outputs[0]), &out_fd) != NPU_OK)
 		return -1;
 	void *pi = mmap(NULL, in_sz, PROT_READ | PROT_WRITE, MAP_SHARED, in_fd, 0);
 	void *po = mmap(NULL, out_sz, PROT_READ | PROT_WRITE, MAP_SHARED, out_fd, 0);
@@ -61,7 +61,11 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 	memset(po, 0xaa, out_sz);
 	dmabuf_sync(out_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
-	int rc = npu_run(sess, &in_fd, 1, &out_fd, 1, out_us);
+	struct npu_profile profile = {0};
+	int rc = npu_run(sess, &in_fd, 1, &out_fd, 1, &profile);
+	if (!rc && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_TRANSFER | NPU_PROFILE_EXEC))
+		rc = NPU_ERR_PROTO;
+	*out_us = profile.exec_us;
 	if (rc == NPU_OK) {
 		dmabuf_sync(out_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
 		*out_hash = fnv1a(po, out_sz);
@@ -120,7 +124,7 @@ int main(int argc, char **argv)
 	/* Bad buffer size test */
 	int tiny = -1, out_ok = -1;
 	if (npu_alloc_dmabuf(c1, 4096, &tiny) == NPU_OK &&
-	    npu_alloc_dmabuf(c1, (size_t)info.outputs[0].bytes, &out_ok) == NPU_OK) {
+	    npu_alloc_dmabuf(c1, npu_tensor_storage_bytes(&info.outputs[0]), &out_ok) == NPU_OK) {
 		int rc = npu_run(s1, &tiny, 1, &out_ok, 1, NULL);
 		if (rc != NPU_ERR_SIZE) {
 			fprintf(stderr, "FAIL: expected NPU_ERR_SIZE, got %d (%s)\n", rc, npu_strerror(rc));
@@ -219,31 +223,42 @@ int main(int argc, char **argv)
 			}
 			dmabuf_sync(fds[0], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 			dmabuf_sync(fds[1], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-			uint32_t gsz[3] = { (uint32_t)n, 1, 1 };
-			uint32_t scalars[2] = { (uint32_t)bias, (uint32_t)n };
-			uint32_t modes = (NPU_CL_BUF_READ << 0) | (NPU_CL_BUF_READ << 2) | (NPU_CL_BUF_WRITE << 4);
-			uint64_t cl_us = 0;
-			int rc = npu_cl_run(cl, 1, gsz, fds, 3, modes, scalars, 2, &cl_us);
-			if (rc != NPU_OK) {
-				fprintf(stderr, "FAIL: npu_cl_run: %s\n", npu_strerror(rc));
-				fails++;
-			} else {
-				int mm = 0;
-				dmabuf_sync(fds[2], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-				for (int i = 0; i < n; i++) {
-					int32_t av = (int32_t)((i * 2654435761u) & 0x7fff);
-					int32_t bv = (int32_t)(((i * 1597334677u) ^ 0x5a5a) & 0x7fff);
-					int32_t exp = av * 7 + bv - (av ^ (bv << 1)) + bias;
-					if (o[i] != exp)
-						mm++;
-				}
-				dmabuf_sync(fds[2], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-				if (mm) {
-					fprintf(stderr, "FAIL: MVPU vec_mix mismatches=%d\n", mm);
+			struct npu_cl_launch_desc desc = {
+				.work_dim = 1, .gsz = { (uint32_t)n }, .num_buffers = 3,
+				.buffers = { {fds[0], NPU_CL_BUF_READ}, {fds[1], NPU_CL_BUF_READ},
+					     {fds[2], NPU_CL_BUF_WRITE} },
+				.num_scalars = 2, .scalars = { (uint32_t)bias, (uint32_t)n },
+			};
+			struct npu_caps caps;
+			unsigned launches = 1;
+			if (npu_get_caps(c1, &caps) == NPU_OK && (caps.mvpu.flags & NPU_CAP_MVPU_BATCH))
+				launches = 2;
+			for (desc.repeat = 1; desc.repeat <= launches; desc.repeat++) {
+				struct npu_profile profile;
+				int rc = npu_cl_run(cl, &desc, &profile);
+				if (!rc && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER))
+					rc = NPU_ERR_PROTO;
+				if (rc != NPU_OK) {
+					fprintf(stderr, "FAIL: npu_cl_run: %s\n", npu_strerror(rc));
 					fails++;
 				} else {
-					printf("PASS: MVPU OpenCL vec_mix n=%d exec=%" PRIu64 " us (0 mismatches)\n",
-					       n, cl_us);
+					int mm = 0;
+					dmabuf_sync(fds[2], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+					for (int i = 0; i < n; i++) {
+						int32_t av = (int32_t)((i * 2654435761u) & 0x7fff);
+						int32_t bv = (int32_t)(((i * 1597334677u) ^ 0x5a5a) & 0x7fff);
+						int32_t exp = av * 7 + bv - (av ^ (bv << 1)) + bias;
+						if (o[i] != exp)
+							mm++;
+					}
+					dmabuf_sync(fds[2], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+					if (mm) {
+						fprintf(stderr, "FAIL: MVPU vec_mix mismatches=%d\n", mm);
+						fails++;
+					} else {
+						printf("PASS: MVPU OpenCL vec_mix n=%d repeat=%u exec=%" PRIu64 " us (0 mismatches)\n",
+						       n, desc.repeat, profile.exec_us);
+					}
 				}
 			}
 			munmap(a, bytes);

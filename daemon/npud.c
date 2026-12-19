@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -35,8 +36,9 @@ struct npud_config g_cfg = {
 	.mvpu_lib    = "libmvpu_runtime.so",
 	.graph_lib   = "libneuron_adapter_mgvi.so",
 	.edma_lib    = "libapusys_edma.so",
+	.workers     = DEFAULT_WORKERS,
+	.job_timeout_ms = DEFAULT_JOB_TIMEOUT_MS,
 	.enable_mvpu = true,
-	.force_copy  = false,
 };
 
 static volatile sig_atomic_t g_stop;
@@ -45,94 +47,54 @@ static void on_signal(int sig)
 {
 	(void)sig;
 	g_stop = 1;
+	/* A vendor call may never return. Never cancel the worker or free
+	 * its DMA buffers in place. Bound process shutdown instead. */
+	alarm(5);
 }
 
-static uint64_t hash_opts(const struct npu_open_opts *opts)
+/* Hash without writing on cache hits. On misses, verify that the bytes
+ * copied into our sealed snapshot still match the lookup key. */
+static int read_model(int fd, off_t size, int copy_fd, uint64_t *hash)
 {
-	return opts ? npu_hash_bytes(opts, sizeof(*opts)) : 0ULL;
-}
-
-static int load_model_slot(size_t midx, const struct npu_open_opts *opts, uint64_t h)
-{
-	struct model_entry *m = &g_models[midx];
-	int rc = m->is_tflite ? tflite_load_model(m, opts) : neuron_load_model(m, opts);
-	if (rc == NPU_OK) {
-		if (opts) {
-			m->has_opts = true;
-			m->opts_hash = h;
-			m->opts = *opts;
-		} else {
-			m->has_opts = false;
-			m->opts_hash = 0;
-			memset(&m->opts, 0, sizeof(m->opts));
+	uint8_t buf[65536];
+	*hash = npu_hash_init();
+	for (off_t off = 0; off < size;) {
+		size_t chunk = (size_t)(size - off);
+		if (chunk > sizeof(buf))
+			chunk = sizeof(buf);
+		ssize_t n = pread(fd, buf, chunk, off);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return NPU_ERR_IO;
+		*hash = npu_hash_update(*hash, buf, (size_t)n);
+		off += n;
+		if (copy_fd < 0)
+			continue;
+		for (ssize_t pos = 0; pos < n;) {
+			ssize_t w = write(copy_fd, buf + pos, (size_t)(n - pos));
+			if (w < 0 && errno == EINTR)
+				continue;
+			if (w <= 0)
+				return NPU_ERR_IO;
+			pos += w;
 		}
 	}
-	return rc;
+	return NPU_OK;
 }
 
-/* Serialize cache misses per vendor library, keeping the registry lock out
- * of compilation. Other clients may keep running already-published models. */
-static int acquire_model(struct session_entry *s, const char *path, bool is_tflite,
-			 uint64_t bytes, uint64_t hash, const struct npu_open_opts *opts)
+static int load_snapshot(struct model_entry *m, int fd, const struct npu_open_opts *opts)
 {
-	static pthread_mutex_t dla_load = PTHREAD_MUTEX_INITIALIZER;
-	static pthread_mutex_t tfl_load = PTHREAD_MUTEX_INITIALIZER;
-	pthread_mutex_t *load_mu = is_tflite ? &tfl_load : &dla_load;
-	uint64_t oh = hash_opts(opts);
-	size_t slot = MAX_MODEL_INSTANCES;
-
-	pthread_mutex_lock(load_mu);
-	pthread_mutex_lock(&g_models_mu);
-	for (size_t i = 0; i < MAX_MODEL_INSTANCES; i++) {
-		struct model_entry *m = &g_models[i];
-		if (m->loading)
-			continue;
-		if (!m->rt) {
-			if (slot == MAX_MODEL_INSTANCES)
-				slot = i;
-			continue;
-		}
-		if (m->is_graph || m->is_tflite != is_tflite || m->content_bytes != bytes ||
-		    m->content_hash != hash || m->has_opts != (opts != NULL) ||
-		    m->opts_hash != oh || (opts && memcmp(&m->opts, opts, sizeof(*opts))))
-			continue;
-		m->active_sessions++;
-		s->model_idx = i;
-		pthread_mutex_unlock(&g_models_mu);
-		pthread_mutex_unlock(load_mu);
-		unlink(path);
-		return NPU_OK;
-	}
-	if (slot == MAX_MODEL_INSTANCES) {
-		pthread_mutex_unlock(&g_models_mu);
-		pthread_mutex_unlock(load_mu);
-		return NPU_ERR_LIMIT;
-	}
-	struct model_entry *m = &g_models[slot];
-	m->loading = true;
-	pthread_mutex_unlock(&g_models_mu);
-
-	snprintf(m->id, sizeof(m->id), "fd-%zu", slot);
-	snprintf(m->path, sizeof(m->path), "%s", path);
-	m->is_tflite = is_tflite;
-	m->is_graph = false;
-	m->is_ephemeral = true;
-	m->content_hash = hash;
-	m->content_bytes = bytes;
-	int rc = load_model_slot(slot, opts, oh);
-
-	pthread_mutex_lock(&g_models_mu);
-	m->loading = false;
-	if (rc == NPU_OK) {
-		m->active_sessions = 1;
-		s->model_idx = slot;
-	} else {
-		m->path[0] = '\0';
-		m->is_ephemeral = false;
-	}
-	pthread_mutex_unlock(&g_models_mu);
-	pthread_mutex_unlock(load_mu);
-	return rc;
+	uint64_t hash;
+	m->model_fd = memfd_create(m->is_tflite ? "model.tflite" : "model.dla",
+				   MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (m->model_fd < 0 || read_model(fd, m->content_bytes, m->model_fd, &hash) ||
+	    hash != m->content_hash ||
+	    fcntl(m->model_fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL))
+		return NPU_ERR_IO;
+	snprintf(m->id, sizeof(m->id), "fd-%zu", (size_t)(m - g_models));
+	snprintf(m->path, sizeof(m->path), "/proc/self/fd/%d", m->model_fd);
+	return m->is_tflite ? tflite_load_model(m, opts) : neuron_load_model(m, opts);
 }
 
 static void handle_open_fd(int cidx, int cfd, const struct npu_req *req,
@@ -143,8 +105,6 @@ static void handle_open_fd(int cidx, int cfd, const struct npu_req *req,
 	struct session_entry *s = NULL;
 	struct stat st;
 	uint8_t hdr[8];
-	char tmpl[64];
-	int tfd = -1;
 	int rc = NPU_ERR_PROTO;
 
 	if (nfds != 1) {
@@ -164,7 +124,7 @@ static void handle_open_fd(int cidx, int cfd, const struct npu_req *req,
 	/* SCM_RIGHTS shares the caller's file offset, even across connections. */
 	rc = NPU_ERR_SIZE;
 	if (fstat(fds[0], &st) < 0 || st.st_size <= (off_t)sizeof(hdr) ||
-	    (uint64_t)st.st_size > MAX_OPEN_FD_BYTES)
+	    (uint64_t)st.st_size > NPU_MAX_MODEL_BYTES)
 		goto done;
 	rc = NPU_ERR_IO;
 	if (pread(fds[0], hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr))
@@ -176,40 +136,18 @@ static void handle_open_fd(int cidx, int cfd, const struct npu_req *req,
 		rc = NPU_ERR_LIMIT;
 		goto done;
 	}
-	snprintf(tmpl, sizeof(tmpl), "/tmp/.npu-fd-XXXXXX%s", is_tflite ? ".tflite" : ".dla");
-	tfd = mkstemps(tmpl, is_tflite ? 7 : 4);
-	if (tfd < 0)
+	uint64_t hash;
+	rc = read_model(fds[0], st.st_size, -1, &hash);
+	if (rc != NPU_OK)
 		goto done;
-	uint64_t hash = npu_hash_init();
-	uint8_t buf[65536];
-	for (off_t off = 0; off < st.st_size;) {
-		size_t chunk = (size_t)(st.st_size - off);
-		if (chunk > sizeof(buf))
-			chunk = sizeof(buf);
-		ssize_t r = pread(fds[0], buf, chunk, off);
-		if (r < 0 && errno == EINTR)
-			continue;
-		if (r <= 0)
-			goto done;
-		hash = npu_hash_update(hash, buf, (size_t)r);
-		off += r;
-		for (ssize_t pos = 0; pos < r;) {
-			ssize_t w = write(tfd, buf + pos, (size_t)(r - pos));
-			if (w < 0 && errno == EINTR)
-				continue;
-			if (w <= 0)
-				goto done;
-			pos += w;
-		}
+	const struct npu_open_opts *options = req->alloc_bytes && npu_requested_opts(&opts) ? &opts : NULL;
+	struct model_entry *m;
+	rc = reserve_model(s, is_tflite, NULL, st.st_size, hash, options, &m);
+	if (rc == NPU_OK && m) {
+		rc = load_snapshot(m, fds[0], options);
+		publish_model(s, m, rc);
 	}
-	rc = acquire_model(s, tmpl, is_tflite, (uint64_t)st.st_size, hash,
-			   req->alloc_bytes ? &opts : NULL);
 done:
-	if (tfd >= 0) {
-		close(tfd);
-		if (rc != NPU_OK)
-			unlink(tmpl);
-	}
 	for (size_t i = 0; i < nfds; i++)
 		close(fds[i]);
 	init_resp(&resp, rc);
@@ -226,7 +164,7 @@ struct async_run_ctx {
 	int    fds[NPU_MAX_IO * 2];
 };
 
-static int run_job_fn(void *arg, int *status_out, uint64_t *exec_us_out)
+static int run_job_fn(void *arg, int *status_out, struct npu_profile *profile)
 {
 	struct async_run_ctx *j = (struct async_run_ctx *)arg;
 	struct model_entry *m = &g_models[j->model_idx];
@@ -234,19 +172,15 @@ static int run_job_fn(void *arg, int *status_out, uint64_t *exec_us_out)
 	size_t map_len[NPU_MAX_IO * 2] = {0};
 	int status = NPU_OK;
 
-	uint64_t t0 = now_us();
-	pthread_mutex_lock(&m->mu);
 	int rc;
 	if (m->is_graph) {
-		status = graph_run_model(m, j->fds, j->nfds);
+		status = graph_run_model(m, j->fds, j->nfds, profile);
 		rc = status;
 	} else if (m->is_tflite) {
-		rc = tflite_run_model(m, j->fds, j->nfds, mapped, map_len, &status);
+		rc = tflite_run_model(m, j->fds, j->nfds, mapped, map_len, &status, profile);
 	} else {
-		rc = neuron_run_model(m, j->fds, j->nfds, mapped, map_len, &status);
+		rc = neuron_run_model(m, j->fds, j->nfds, mapped, map_len, &status, profile);
 	}
-	pthread_mutex_unlock(&m->mu);
-	uint64_t elapsed = now_us() - t0;
 	unmap_dmabuf_tensors(j->nfds, mapped, map_len);
 
 	if (status != NPU_OK)
@@ -255,7 +189,6 @@ static int run_job_fn(void *arg, int *status_out, uint64_t *exec_us_out)
 		*status_out = NPU_ERR_BACKEND;
 	else
 		*status_out = NPU_OK;
-	*exec_us_out = elapsed;
 	return rc;
 }
 
@@ -264,13 +197,7 @@ static void run_job_cleanup(void *arg)
 	struct async_run_ctx *j = (struct async_run_ctx *)arg;
 	if (!j)
 		return;
-	pthread_mutex_lock(&g_models_mu);
-	if (j->model_idx < MAX_MODEL_INSTANCES) {
-		if (g_models[j->model_idx].active_jobs > 0)
-			g_models[j->model_idx].active_jobs--;
-		release_model_if_unused_locked(j->model_idx);
-	}
-	pthread_mutex_unlock(&g_models_mu);
+	put_model(j->model_idx, true);
 	for (size_t i = 0; i < j->nfds; i++)
 		close(j->fds[i]);
 	free(j);
@@ -280,14 +207,17 @@ static void reply_wait(int cidx, int cfd, uint64_t sid, uint64_t job_id, int tim
 {
 	struct npu_resp resp;
 	int status = NPU_OK;
-	uint64_t exec_us = 0;
-	int rc = npu_sched_wait(g_sched, cidx, sid, job_id, timeout_ms, &status, &exec_us);
+	struct npu_profile profile = {0};
+	int rc = npu_sched_wait(g_sched, cidx, sid, job_id, timeout_ms, &status, &profile);
 	if (rc == -2)
 		status = NPU_ERR_TIMEOUT;
 	else if (rc != 0)
 		status = NPU_ERR_INVALID_SESSION;
 	init_resp(&resp, status);
-	resp.exec_us = exec_us;
+	if (status == NPU_ERR_TIMEOUT)
+		resp.job_id = job_id;
+	else
+		resp.profile = profile;
 	send_resp(cfd, &resp, NULL, 0);
 }
 
@@ -301,6 +231,10 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 		goto fail;
 	}
 	struct model_entry *m = &g_models[s->model_idx];
+	if (req->flags > (req->type == NPU_MSG_SUBMIT ? 1u : 0u)) {
+		init_resp(&resp, NPU_ERR_PROTO);
+		goto fail;
+	}
 	if (req->num_inputs != m->num_inputs || req->num_outputs != m->num_outputs ||
 	    nfds != (size_t)(m->num_inputs + m->num_outputs)) {
 		init_resp(&resp, NPU_ERR_FDS);
@@ -309,7 +243,8 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 	for (size_t i = 0; i < nfds; i++) {
 		bool is_in = i < m->num_inputs;
 		size_t idx = is_in ? i : i - m->num_inputs;
-		size_t expected = (size_t)(is_in ? m->inputs[idx].bytes : m->outputs[idx].bytes);
+		const struct npu_tensor_desc *desc = is_in ? &m->inputs[idx] : &m->outputs[idx];
+		size_t expected = (size_t)npu_tensor_storage_bytes(desc);
 		off_t actual = lseek(fds[i], 0, SEEK_END);
 		if (actual < 0 || (uint64_t)actual < expected) {
 			init_resp(&resp, NPU_ERR_SIZE);
@@ -326,42 +261,35 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 	for (size_t i = 0; i < nfds; i++)
 		j->fds[i] = fds[i];
 
-	int prio = m->has_opts && m->opts.priority != NPU_PRIO_DEFAULT
-		   ? (int)m->opts.priority : (int)NPU_PRIO_MEDIUM;
+	int prio = m->options.effective.priority;
+	int event_fd = -1;
 	uint64_t job_id = 0;
 	pthread_mutex_lock(&g_models_mu);
 	m->active_jobs++;
 	pthread_mutex_unlock(&g_models_mu);
-	if (!g_sched || npu_sched_submit(g_sched, cidx, s->id, prio,
-					 run_job_fn, run_job_cleanup, j, &job_id) != 0) {
+	int rc = npu_sched_submit(g_sched, cidx, s->id, j->model_idx, prio, run_job_fn,
+				  run_job_cleanup, j, &job_id, req->flags ? &event_fd : NULL);
+	if (rc != NPU_OK) {
 		run_job_cleanup(j);
-		init_resp(&resp, NPU_ERR_LIMIT);
+		init_resp(&resp, rc);
 		send_resp(cfd, &resp, NULL, 0);
 		return;
 	}
 	if (req->type != NPU_MSG_SUBMIT) {
-		reply_wait(cidx, cfd, s->id, job_id, -1);
+		reply_wait(cidx, cfd, s->id, job_id, (int)g_cfg.job_timeout_ms);
 		return;
 	}
 	init_resp(&resp, NPU_OK);
 	resp.job_id = job_id;
-	send_resp(cfd, &resp, NULL, 0);
+	send_resp(cfd, &resp, &event_fd, event_fd >= 0 ? 1 : 0);
+	if (event_fd >= 0)
+		close(event_fd);
 	return;
 
 fail:
 	for (size_t i = 0; i < nfds; i++)
 		close(fds[i]);
 	send_resp(cfd, &resp, NULL, 0);
-}
-
-/* Query the launcher's mounted libraries without loading vendor code on CAPS. */
-static bool probe_lib_exists(const char *name)
-{
-	if (strchr(name, '/'))
-		return access(name, R_OK) == 0;
-	char path[PATH_MAX];
-	int n = snprintf(path, sizeof(path), "/vendor/lib64/%s", name);
-	return n > 0 && (size_t)n < sizeof(path) && access(path, R_OK) == 0;
 }
 
 static void handle_request(int cidx, int cfd, const struct npu_req *req,
@@ -383,27 +311,21 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		return;
 	}
 	if (req->type == NPU_MSG_CL_RUN) {
+		uint64_t start = now_us();
 		pthread_mutex_lock(&g_mvpu_mu);
-		mvpu_handle_cl_run(cidx, cfd, req, fds, nfds);
-		pthread_mutex_unlock(&g_mvpu_mu);
-		return;
-	}
-	if (req->type == NPU_MSG_CL_BATCH_RUN) {
-		pthread_mutex_lock(&g_mvpu_mu);
-		mvpu_handle_cl_batch_run(cidx, cfd, req, fds, nfds);
+		mvpu_handle_cl_run(cidx, cfd, req, fds, nfds, now_us() - start);
 		pthread_mutex_unlock(&g_mvpu_mu);
 		return;
 	}
 	if (req->type == NPU_MSG_GRAPH_OPEN) {
-		pthread_mutex_lock(&g_graph_mu);
 		graph_handle_open(cidx, cfd, req, fds, nfds);
-		pthread_mutex_unlock(&g_graph_mu);
 		return;
 	}
 	if (req->type == NPU_MSG_EDMA_RUN) {
 		static pthread_mutex_t edma_mu = PTHREAD_MUTEX_INITIALIZER;
+		uint64_t start = now_us();
 		pthread_mutex_lock(&edma_mu);
-		edma_handle_run(cfd, req, fds, nfds);
+		edma_handle_run(cfd, req, fds, nfds, now_us() - start);
 		pthread_mutex_unlock(&edma_mu);
 		return;
 	}
@@ -430,28 +352,28 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		struct npu_caps *c = &resp.payload.caps;
 		bool has_apu = (access("/dev/apusys", R_OK | W_OK) == 0);
 		c->proto_version = NPU_PROTO_VERSION;
-		c->backends = 0;
-		if (has_apu) {
-			if (probe_lib_exists(g_cfg.runtime_lib))
-				c->backends |= NPU_BACKEND_DLA;
-			if (probe_lib_exists(g_cfg.tflite_lib) && tflite_has_adapter())
-				c->backends |= NPU_BACKEND_TFLITE;
-			if (g_cfg.enable_mvpu && probe_lib_exists(g_cfg.mvpu_lib))
-				c->backends |= NPU_BACKEND_MVPU_CL;
-			if (probe_lib_exists(g_cfg.graph_lib))
-				c->backends |= NPU_BACKEND_GRAPH;
-			if (probe_lib_exists(g_cfg.edma_lib) && probe_lib_exists("libapu_mdw.so"))
-				c->backends |= NPU_BACKEND_EDMA;
-		}
-		c->flags = NPU_CAP_ASYNC_SCHED | NPU_CAP_OPEN_FD | NPU_CAP_MULTI_OPTS_CACHE;
-		if ((c->backends & NPU_BACKEND_GRAPH) ||
-		    ((c->backends & NPU_BACKEND_DLA) && g_dmabuf_mode != 0))
-			c->flags |= NPU_CAP_DMABUF_DIRECT;
-		if (c->backends & NPU_BACKEND_MVPU_CL)
-			c->flags |= NPU_CAP_MVPU_BATCH;
+		/* Resolve required entry points once. Explicit runtime paths also
+		 * allow software runtimes and Linux test doubles without APUSYS. */
+		if (has_apu || g_cfg.runtime_lib[0] == '/')
+			c->dla = neuron_caps();
+		if (has_apu || g_cfg.tflite_lib[0] == '/')
+			c->tflite = tflite_caps();
+		if (has_apu || g_cfg.graph_lib[0] == '/')
+			c->graph = graph_caps();
+		if (g_cfg.enable_mvpu && (has_apu || g_cfg.mvpu_lib[0] == '/'))
+			c->mvpu = mvpu_caps(&c->max_wg_size);
+		if (has_apu)
+			c->edma = edma_caps();
+		if (c->dla.flags) c->backends |= NPU_BACKEND_DLA;
+		if (c->tflite.flags) c->backends |= NPU_BACKEND_TFLITE;
+		if (c->graph.flags) c->backends |= NPU_BACKEND_GRAPH;
+		if (c->mvpu.flags) c->backends |= NPU_BACKEND_MVPU_CL;
+		if (c->edma.flags) c->backends |= NPU_BACKEND_EDMA;
+		c->flags = c->dla.flags | c->tflite.flags | c->graph.flags |
+			   c->mvpu.flags | c->edma.flags;
 		c->mdla_cores = has_apu ? 2u : 0u;
-		c->mvpu_cores = (c->backends & NPU_BACKEND_MVPU_CL) ? 1u : 0u;
-		c->max_wg_size = 64;
+		c->mvpu_cores = c->mvpu.flags ? 1u : 0u;
+		c->max_workers = g_cfg.workers;
 		c->max_io = NPU_MAX_IO;
 		c->max_models = MAX_MODEL_INSTANCES;
 		c->max_sessions = MAX_SESSIONS;
@@ -459,6 +381,10 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		send_resp(cfd, &resp, NULL, 0);
 		break;
 	}
+	case NPU_MSG_CANCEL:
+		init_resp(&resp, npu_sched_cancel(g_sched, cidx, req->session_id, req->job_id));
+		send_resp(cfd, &resp, NULL, 0);
+		break;
 	case NPU_MSG_WAIT:
 		if (req->flags > 1 || req->alloc_bytes > INT_MAX) {
 			init_resp(&resp, NPU_ERR_PROTO);
@@ -555,9 +481,21 @@ struct client {
 	pthread_t thread;
 };
 
+static bool send_greeting(int fd, int status)
+{
+	struct npu_greeting hello = { NPU_PROTO_MAGIC, NPU_PROTO_VERSION, status };
+	ssize_t n;
+	do {
+		n = send(fd, &hello, sizeof(hello), MSG_NOSIGNAL | MSG_DONTWAIT);
+	} while (n < 0 && errno == EINTR);
+	return n == sizeof(hello);
+}
+
 static void *serve_client(void *arg)
 {
 	struct client *client = arg;
+	if (!send_greeting(client->fd, NPU_OK))
+		goto done;
 	for (;;) {
 		struct npu_req req;
 		int fds[NPU_MAX_IO * 2];
@@ -574,6 +512,7 @@ static void *serve_client(void *arg)
 			break;
 		}
 	}
+done:
 	close_client_sessions(client->idx);
 	/* At most MAX_CLIENTS single-byte notifications can be outstanding. */
 	unsigned char idx = (unsigned char)client->idx;
@@ -609,8 +548,9 @@ static int serve(int listen_fd, unsigned int idle_timeout_s)
 		{ .fd = done[0], .events = POLLIN },
 	};
 	int status = 0;
+	int tick_ms = g_cfg.job_timeout_ms < 1000 ? (int)g_cfg.job_timeout_ms : 1000;
 	while (!g_stop) {
-		int rc = poll(pfds, 2, 1000);
+		int rc = poll(pfds, 2, tick_ms);
 		if (rc < 0 && errno == EINTR)
 			continue;
 		if (rc < 0) {
@@ -618,7 +558,13 @@ static int serve(int listen_fd, unsigned int idle_timeout_s)
 			status = 1;
 			break;
 		}
-		if (!rc && !active && idle_timeout_s &&
+		if (!npu_sched_maintain(g_sched, now_us())) {
+			/* No safe vendor abort is available. Let socket activation
+			 * start a fresh daemon rather than reusing a live DMA slot. */
+			fprintf(stderr, "npud: inference watchdog expired, terminating daemon\n");
+			_exit(EXIT_FAILURE);
+		}
+		if (!rc && !active && !npu_sched_used(g_sched) && idle_timeout_s &&
 		    now_us() - idle_since >= (uint64_t)idle_timeout_s * 1000000ULL) {
 			fprintf(stderr, "npud: idle timeout reached (%us), exiting\n", idle_timeout_s);
 			break;
@@ -648,6 +594,7 @@ static int serve(int listen_fd, unsigned int idle_timeout_s)
 		while (i < MAX_CLIENTS && clients[i].fd >= 0)
 			i++;
 		if (i == MAX_CLIENTS) {
+			send_greeting(fd, NPU_ERR_BUSY);
 			close(fd);
 			continue;
 		}
@@ -655,6 +602,7 @@ static int serve(int listen_fd, unsigned int idle_timeout_s)
 		rc = pthread_create(&clients[i].thread, NULL, serve_client, &clients[i]);
 		if (rc != 0) {
 			fprintf(stderr, "npud: starting client worker: %s\n", strerror(rc));
+			send_greeting(fd, NPU_ERR_BUSY);
 			close(fd);
 			clients[i].fd = -1;
 			continue;
@@ -691,6 +639,23 @@ int main(int argc, char **argv)
 			sock_gid = atoi(argv[++i]);
 		} else if (!strcmp(argv[i], "--idle-timeout") && i + 1 < argc) {
 			idle_timeout_s = (unsigned int)strtoul(argv[++i], NULL, 10);
+		} else if (!strcmp(argv[i], "--job-timeout-ms") && i + 1 < argc) {
+			char *end;
+			const char *arg = argv[++i];
+			unsigned long n = strtoul(arg, &end, 10);
+			if (*arg < '0' || *arg > '9' || *end || !n || n > NPU_MAX_COMPILE_MS)
+				return 2;
+			g_cfg.job_timeout_ms = (uint32_t)n;
+		} else if (!strcmp(argv[i], "--workers") && i + 1 < argc) {
+			char *end;
+			const char *arg = argv[++i];
+			unsigned long n = strtoul(arg, &end, 10);
+			if (*arg < '0' || *arg > '9' || *end || !n ||
+			    n > MAX_JOBS || n > MAX_MODEL_INSTANCES) {
+				fprintf(stderr, "npud: invalid worker count '%s'\n", arg);
+				return 2;
+			}
+			g_cfg.workers = (unsigned int)n;
 		} else if (!strcmp(argv[i], "--dma-heap") && i + 1 < argc) {
 			g_cfg.dma_heap = argv[++i];
 		} else if (!strcmp(argv[i], "--runtime-lib") && i + 1 < argc) {
@@ -707,11 +672,10 @@ int main(int argc, char **argv)
 			g_cfg.enable_mvpu = false;
 		} else if (!strcmp(argv[i], "--no-dmabuf-fd")) {
 			g_cfg.force_copy = true;
-			g_dmabuf_mode = 0;
 		} else {
 			fprintf(stderr,
 				"Usage: %s [--socket path] [--group gid] "
-				"[--idle-timeout sec] [--dma-heap path] [--runtime-lib lib] "
+				"[--workers N] [--job-timeout-ms N] [--idle-timeout sec] [--dma-heap path] [--runtime-lib lib] "
 				"[--tflite-lib lib] [--mvpu-lib lib] "
 				"[--graph-lib lib] [--edma-lib lib] "
 				"[--disable-mvpu] [--no-dmabuf-fd]\n", argv[0]);
@@ -719,10 +683,7 @@ int main(int argc, char **argv)
 		}
 	}
 
-	for (size_t i = 0; i < MAX_MODEL_INSTANCES; i++)
-		pthread_mutex_init(&g_models[i].mu, NULL);
-
-	g_sched = npu_sched_create(MAX_JOBS);
+	g_sched = npu_sched_create(MAX_JOBS, g_cfg.workers, g_cfg.job_timeout_ms);
 	if (!g_sched) {
 		fprintf(stderr, "npud: failed to start async scheduler\n");
 		return 1;

@@ -40,15 +40,13 @@ The operator index selects an entry in `operator_codes`. Input and output indice
 
 ```c
 npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
-                                 int enable_cache);
+                                 const struct npu_open_opts *opts);
 int npu_run(npu_session *sess, const int *in_fds, size_t num_in,
-            const int *out_fds, size_t num_out, uint64_t *out_exec_us);
+            const int *out_fds, size_t num_out, struct npu_profile *profile);
 ```
 
 Pass DMA-BUF descriptors in the order of the subgraph's input and output arrays. Close the session with `npu_close()`. See [the device tests](../tests/test_backends.c) for the numerical checks.
 
-Graph sessions support `npu_get_info`, `npu_run` and `npu_submit` / `npu_wait`. The returned descriptors carry the logical byte count, dimensions, dtype, scale and zero point. The JSON format does not specify a layout.
+Graph sessions support `npu_get_info`, `npu_run` and `npu_submit` / `npu_wait`. The returned descriptors carry the logical byte count, dimensions, dtype, scale and zero point. An optional tensor `layout` field accepts `NHWC`, `NCHW` or `FLAT`. It describes the supplied order and causes no data conversion. An omitted layout remains unknown.
 
-With `enable_cache != 0`, byte-identical JSON can share a compiled instance while another cache-enabled session or job still holds it. A zero flag requests a private instance. The daemon releases the compilation when its last session and job finish.
-
-To reproduce the checks on the phone, run `test-npu /run/npu-mt6895/npu.sock --backends`. The LOGISTIC test allows a one-code rounding difference. All four activation cases matched the reference exactly on the tested K50.
+Byte-identical JSON with matching options can share a compiled instance while another session or job holds it. Set `NPU_OPT_NO_CACHE` in `opts.flags` for a private instance. Use `opts.priority` for scheduling and `opts.compile_opts` for compiler hints. See [applied settings](API.md#checking-applied-settings). The daemon releases the compilation when its last session and job finish.

@@ -12,7 +12,7 @@ extern "C" {
 #endif
 
 /* Connect to the npu-mt6895 socket (pass NULL for NPU_DEFAULT_SOCK).
- * Returns NULL and sets errno on failure. */
+ * Returns NULL and sets errno on failure, including EBUSY at the client limit. */
 npu_ctx *npu_connect(const char *sock_path);
 void npu_disconnect(npu_ctx *ctx);
 
@@ -27,9 +27,9 @@ npu_session *npu_open(npu_ctx *ctx, const char *model_path,
 npu_session *npu_open_fd(npu_ctx *ctx, int model_fd, uint32_t format,
 			 const struct npu_open_opts *opts);
 /* Neuron JSON graphs also support get_info, run, submit and wait.
- * Nonzero enable_cache shares matching live graph instances. */
+ * Matching live graphs are shared unless NPU_OPT_NO_CACHE is set. */
 npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
-				 int enable_cache);
+				 const struct npu_open_opts *opts);
 void npu_close(npu_session *sess);
 
 /* Query current tensor descriptors and DMA-BUF path from the daemon.
@@ -41,36 +41,36 @@ int npu_alloc_dmabuf(npu_ctx *ctx, size_t bytes, int *out_fd);
 
 /* Execute inference synchronously using caller-owned DMA-BUF fds. */
 int npu_run(npu_session *sess, const int *in_fds, size_t num_in,
-	    const int *out_fds, size_t num_out, uint64_t *out_exec_us);
+	    const int *out_fds, size_t num_out, struct npu_profile *profile);
 
-/* Submit inference asynchronously through the daemon priority scheduler. */
+/* After a synchronous timeout, collect this job with npu_wait before
+ * touching the buffers or calling npu_run on this session again. */
+uint64_t npu_pending_job(const npu_session *sess);
+
+/* Optional out_event_fd receives a caller-owned, nonblocking eventfd.
+ * Poll/epoll for readiness, collect once with npu_wait, then close the fd. */
 int npu_submit(npu_session *sess, const int *in_fds, size_t num_in,
-	       const int *out_fds, size_t num_out, uint64_t *out_job_id);
+	       const int *out_fds, size_t num_out, uint64_t *out_job_id,
+	       int *out_event_fd);
 
-/* Wait for an asynchronously submitted job (timeout_ms < 0 waits indefinitely). */
+/* Wait for an asynchronously submitted job (timeout_ms < 0 uses the daemon limit). */
 int npu_wait(npu_session *sess, uint64_t job_id, int timeout_ms,
-	     uint64_t *out_exec_us);
+	     struct npu_profile *profile);
+
+/* Cancel a queued job. Collect NPU_ERR_CANCELED via npu_wait.
+ * A running job returns NPU_ERR_BUSY and a finished job NPU_ERR_ALREADY_DONE. */
+int npu_cancel(npu_session *sess, uint64_t job_id);
 
 /* Compile an OpenCL 1.2 kernel for MVPU and return a session handle. */
 npu_session *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *source);
 
-/* Launch an MVPU OpenCL kernel session.
- * Buffer arguments (0..num_bufs-1) come first as DMA-BUF fds; buf_modes holds
- * 2-bit direction flags (NPU_CL_BUF_READ / WRITE / RW) per buffer.
- * Optional trailing 32-bit scalar args (int32/uint32/float) follow. */
-int npu_cl_run(npu_session *sess, uint32_t work_dim, const uint32_t gsz[3],
-	       const int *buf_fds, size_t num_bufs, uint32_t buf_modes,
-	       const uint32_t *scalars, size_t num_scalars, uint64_t *out_exec_us);
-
-/* Launch an MVPU OpenCL kernel batch (repeat launches via clCreateBatchMTK). */
-int npu_cl_batch_run(npu_session *sess, uint32_t work_dim, const uint32_t gsz[3],
-		     const int *buf_fds, size_t num_bufs, uint32_t buf_modes,
-		     const uint32_t *scalars, size_t num_scalars,
-		     uint32_t repeat, uint64_t *out_exec_us);
+/* Buffer arguments precede trailing 32-bit scalar arguments. */
+int npu_cl_run(npu_session *sess, const struct npu_cl_launch_desc *desc,
+	       struct npu_profile *profile);
 
 /* Execute a hardware EDMA operation (libapusys_edma.so). */
 int npu_edma_run(npu_ctx *ctx, int src_fd, int dst_fd,
-		 const struct npu_edma_desc *desc, uint64_t *out_exec_us);
+		 const struct npu_edma_desc *desc, struct npu_profile *profile);
 
 /* Last operation status on this context, including open and close.
  * Success resets it to NPU_OK. Reading it does not change the status. */

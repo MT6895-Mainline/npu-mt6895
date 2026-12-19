@@ -10,6 +10,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <sys/epoll.h>
 
 #include "npu_mt6895.h"
 
@@ -77,7 +78,10 @@ static int test_image(npu_ctx *ctx, struct npu_edma_desc d)
 	memset(out, 0xff, dst.size);
 	if (sync_buf(dst.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE))
 		goto done;
-	int status = npu_edma_run(ctx, src.fd, dst.fd, &d, NULL);
+	struct npu_profile profile;
+	int status = npu_edma_run(ctx, src.fd, dst.fd, &d, &profile);
+	if (!status && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER))
+		status = NPU_ERR_PROTO;
 	if (status != NPU_OK) {
 		fprintf(stderr, "EDMA returned %s\n", npu_strerror(status));
 		goto done;
@@ -201,7 +205,7 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 	struct test_buf bufs[3] = { { .fd = -1 }, { .fd = -1 }, { .fd = -1 } };
 	int fds[3];
 	const char *ins = n == 2 ? "[0,1]" : "[0]";
-	snprintf(input, sizeof(input), "{\"shape\":[1,%u,%u,4],%s}", side, side, quantized ?
+	snprintf(input, sizeof(input), "{\"shape\":[1,%u,%u,4],\"layout\":\"NHWC\",%s}", side, side, quantized ?
 		 "\"type\":\"uint8\",\"scale\":0.125,\"zero_point\":128" : "\"type\":\"float32\"");
 	if (logistic)
 		snprintf(output, sizeof(output), "{\"shape\":[1,%u,%u,4],\"type\":\"uint8\","
@@ -216,7 +220,8 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 		 input, n == 2 ? input : "", n == 2 ? "," : "",
 		 fused ? input : "", fused ? "," : "", output, ins, n + fused, ins, n,
 		 fused ? ",{\"opcode_index\":1,\"inputs\":[2],\"outputs\":[3]}" : "");
-	npu_session *s = npu_open_graph_json(ctx, json, strlen(json), 1);
+	struct npu_open_opts opts = { .priority = NPU_PRIO_HIGH, .flags = NPU_OPT_DEEP_FUSION };
+	npu_session *s = npu_open_graph_json(ctx, json, strlen(json), &opts);
 	int rc = -1;
 	if (!s) {
 		fprintf(stderr, "Graph %s open failed (%d)\n", op, npu_last_error(ctx));
@@ -225,6 +230,11 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 	struct npu_model_info info;
 	if (npu_get_info(s, &info) || info.num_inputs != (uint32_t)n ||
 	    info.num_outputs != 1 || info.dmabuf_mode != NPU_DMABUF_DIRECT ||
+	    info.backend != NPU_BACKEND_GRAPH || info.options.effective.priority != NPU_PRIO_HIGH ||
+	    info.options.applied != NPU_OPT_PRIORITY || info.options.ignored != NPU_OPT_DEEP_FUSION ||
+	    !(info.inputs[0].flags & NPU_TENSOR_LAYOUT) || info.inputs[0].layout != NPU_LAYOUT_NHWC ||
+	    !(info.outputs[0].flags & NPU_TENSOR_SHAPE) ||
+	    !!(info.outputs[0].flags & NPU_TENSOR_QUANTIZATION) != !!quantized ||
 	    check_tensor(&info.outputs[0], side, quantized, logistic))
 		goto done;
 	for (int i = 0; i <= n; i++) {
@@ -246,20 +256,41 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 		if (sync_buf(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE))
 			goto done;
 	}
+	struct npu_profile profile;
 	int status;
 	if (fused) {
+		struct npu_open_opts strict = opts;
+		strict.required = NPU_OPT_DEEP_FUSION;
+		npu_session *unsupported = npu_open_graph_json(ctx, json, strlen(json), &strict);
+		if (unsupported || npu_last_error(ctx) != NPU_ERR_UNSUPPORTED) {
+			npu_close(unsupported);
+			goto done;
+		}
 		/* Reuse the live graph, then close one session while the other runs. */
-		npu_session *peer = npu_open_graph_json(ctx, json, strlen(json), 1);
+		npu_session *peer = npu_open_graph_json(ctx, json, strlen(json), &opts);
 		if (!peer)
 			goto done;
 		uint64_t job = 0;
-		status = npu_submit(s, fds, n, fds + n, 1, &job);
+		int event_fd = -1;
+		status = npu_submit(s, fds, n, fds + n, 1, &job, &event_fd);
 		npu_close(peer);
-		if (!status)
-			status = npu_wait(s, job, 5000, NULL);
+		if (!status) {
+			int ep = epoll_create1(EPOLL_CLOEXEC);
+			struct epoll_event ev = { .events = EPOLLIN };
+			if (ep < 0 || epoll_ctl(ep, EPOLL_CTL_ADD, event_fd, &ev) ||
+			    epoll_wait(ep, &ev, 1, 5000) != 1)
+				status = NPU_ERR_TIMEOUT;
+			else
+				status = npu_wait(s, job, 0, &profile);
+			if (ep >= 0)
+				close(ep);
+			close(event_fd);
+		}
 	} else {
-		status = npu_run(s, fds, n, fds + n, 1, NULL);
+		status = npu_run(s, fds, n, fds + n, 1, &profile);
 	}
+	if (!status && profile.flags != (NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER))
+		status = NPU_ERR_PROTO;
 	if (status != NPU_OK) {
 		fprintf(stderr, "Graph %s run failed (%d)\n", op, status);
 		goto done;

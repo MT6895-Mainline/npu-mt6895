@@ -6,7 +6,14 @@
 #include "npu_types.h"
 
 #define NPU_PROTO_MAGIC      0x524e5055u /* "RNPU" */
-#define NPU_PROTO_VERSION    3u
+#define NPU_PROTO_VERSION    5u
+
+/* The server sends admission status before the client sends its first RPC. */
+struct npu_greeting {
+	uint32_t magic;
+	uint32_t version;
+	int32_t status;
+};
 
 enum npu_msg_type {
 	NPU_MSG_INFO         = 1,
@@ -21,13 +28,14 @@ enum npu_msg_type {
 	NPU_MSG_WAIT         = 10,/* Waits for async job_id with optional timeout_ms */
 	NPU_MSG_GRAPH_OPEN   = 11,/* Opens ANeuroPilotGraph from JSON memfd */
 	NPU_MSG_EDMA_RUN     = 12,/* Inline descriptor and two DMA-BUF fds */
-	NPU_MSG_CL_BATCH_RUN = 13,/* Executes batched MVPU OpenCL kernel launches */
+	NPU_MSG_CANCEL       = 13,
 };
 
 /* OPEN_FD carries a fixed-width payload for this protocol version.
  * alloc_bytes is zero for backend defaults, sizeof(npu_wire_opts) otherwise. */
 struct npu_wire_opts {
 	uint32_t flags;
+	uint32_t required;
 	uint32_t accel_mode;
 	uint32_t priority;
 	uint32_t boost_hint;
@@ -40,13 +48,35 @@ struct npu_wire_opts {
 	char compile_opts[128];
 };
 
+static inline uint32_t npu_requested_opts(const struct npu_open_opts *o)
+{
+	if (!o)
+		return 0;
+	return o->flags |
+	       (o->accel_mode ? NPU_OPT_ACCEL_MODE : 0) |
+	       (o->priority ? NPU_OPT_PRIORITY : 0) |
+	       (o->boost_hint ? NPU_OPT_BOOST_HINT : 0) |
+	       (o->boost_duration_ms ? NPU_OPT_BOOST_DURATION : 0) |
+	       (o->warmup_runs ? NPU_OPT_WARMUP_RUNS : 0) |
+	       (o->exec_timeout_ms ? NPU_OPT_EXEC_TIMEOUT : 0) |
+	       (o->compile_timeout_ms ? NPU_OPT_COMPILE_TIMEOUT : 0) |
+	       (o->max_partitions ? NPU_OPT_MAX_PARTITIONS : 0) |
+	       (o->cache_dir[0] ? NPU_OPT_CACHE_DIR : 0) |
+	       (o->compile_opts[0] ? NPU_OPT_COMPILE_OPTS : 0);
+}
+
 static inline int npu_validate_opts(const struct npu_open_opts *opts)
 {
 	const uint32_t flags = NPU_OPT_DEEP_FUSION | NPU_OPT_LOW_LATENCY |
-			       NPU_OPT_DISALLOW_CPU | NPU_OPT_DISABLE_FP16;
-	if ((opts->flags & ~flags) || opts->accel_mode > NPU_ACCEL_CPU ||
+			       NPU_OPT_DISALLOW_CPU | NPU_OPT_DISABLE_FP16 | NPU_OPT_NO_CACHE;
+	if ((opts->flags & ~flags) || (opts->required & ~npu_requested_opts(opts)) ||
+	    opts->accel_mode > NPU_ACCEL_CPU || opts->max_partitions > NPU_MAX_PARTITIONS ||
+	    opts->warmup_runs > NPU_MAX_WARMUP_RUNS || opts->boost_duration_ms > NPU_MAX_BOOST_MS ||
+	    opts->exec_timeout_ms > NPU_MAX_EXEC_MS || opts->compile_timeout_ms > NPU_MAX_COMPILE_MS ||
+	    (opts->accel_mode == NPU_ACCEL_CPU && (opts->flags & NPU_OPT_DISALLOW_CPU)) ||
 	    opts->priority > NPU_PRIO_HIGH || opts->boost_hint > 100 ||
 	    !memchr(opts->cache_dir, 0, sizeof(opts->cache_dir)) ||
+	    (opts->cache_dir[0] && strcmp(opts->cache_dir, NPU_CACHE_DIR)) ||
 	    !memchr(opts->compile_opts, 0, sizeof(opts->compile_opts)))
 		return NPU_ERR_PROTO;
 	return NPU_OK;
@@ -57,6 +87,7 @@ static inline void npu_encode_opts(struct npu_wire_opts *dst,
 {
 	*dst = (struct npu_wire_opts) {
 		.flags = src->flags,
+		.required = src->required,
 		.accel_mode = src->accel_mode,
 		.priority = src->priority,
 		.boost_hint = src->boost_hint,
@@ -75,6 +106,7 @@ static inline void npu_decode_opts(struct npu_open_opts *dst,
 {
 	*dst = (struct npu_open_opts) {
 		.flags = src->flags,
+		.required = src->required,
 		.accel_mode = src->accel_mode,
 		.priority = src->priority,
 		.boost_hint = src->boost_hint,
@@ -92,14 +124,14 @@ struct npu_cl_launch {
 	uint32_t gsz[3];                      /* Global work size (1D/2D/3D) */
 	uint32_t scalars[NPU_CL_MAX_SCALARS]; /* Trailing 32-bit scalar kernel args */
 	uint32_t buf_modes;                   /* 2 bits per buffer fd (NPU_CL_BUF_*) */
-	uint32_t reserved[3];
+	uint32_t repeat;
 };
 
 struct npu_req {
 	uint32_t magic;
 	uint32_t version;
 	uint32_t type;       /* enum npu_msg_type */
-	uint32_t flags;      /* For CL_RUN: work_dim (1..3) */
+	uint32_t flags;      /* format, work_dim, eventfd request or infinite wait */
 	uint64_t session_id;
 	uint64_t alloc_bytes;/* payload length, allocation size or WAIT timeout */
 	uint32_t num_inputs; /* For CL_RUN: buffer arg count */
@@ -117,7 +149,13 @@ struct npu_resp_info {
 	uint64_t session_id;
 	uint32_t num_inputs;
 	uint32_t num_outputs;
-	uint32_t dmabuf_mode; /* enum npu_dmabuf_mode */
+	uint32_t dmabuf_mode;
+	uint32_t backend;
+	uint32_t requested;
+	uint32_t applied;
+	uint32_t ignored;
+	uint32_t vendor_priority;
+	struct npu_wire_opts effective;
 	struct npu_tensor_desc inputs[NPU_MAX_IO];
 	struct npu_tensor_desc outputs[NPU_MAX_IO];
 };
@@ -128,7 +166,7 @@ struct npu_resp {
 	int32_t  status;     /* enum npu_status */
 	uint32_t flags;
 	union {
-		uint64_t exec_us;
+		struct npu_profile profile;
 		uint64_t job_id; /* SUBMIT */
 	};
 	union {
@@ -138,13 +176,13 @@ struct npu_resp {
 };
 
 /* Both the bionic daemon and glibc client must agree on these layouts. */
-_Static_assert(sizeof(struct npu_req) == 336, "v3 request");
-_Static_assert(sizeof(struct npu_resp) == 2352, "v3 response");
-_Static_assert(sizeof(struct npu_caps) == 40, "v3 capabilities");
-_Static_assert(sizeof(struct npu_tensor_desc) == 72, "v3 tensor descriptor");
-_Static_assert(sizeof(struct npu_edma_desc) == 44, "v3 EDMA descriptor");
-_Static_assert(sizeof(struct npu_wire_opts) == 292, "v3 open options");
-_Static_assert(sizeof(((struct npu_open_opts *)0)->cache_dir) == 128, "v3 cache dir");
-_Static_assert(sizeof(((struct npu_open_opts *)0)->compile_opts) == 128, "v3 compile opts");
+_Static_assert(sizeof(struct npu_req) == 336, "request");
+_Static_assert(sizeof(struct npu_resp) == 3968, "response");
+_Static_assert(sizeof(struct npu_caps) == 104, "capabilities");
+_Static_assert(sizeof(struct npu_tensor_desc) == 112, "tensor descriptor");
+_Static_assert(sizeof(struct npu_edma_desc) == 44, "EDMA descriptor");
+_Static_assert(sizeof(struct npu_wire_opts) == 296, "open options");
+_Static_assert(sizeof(((struct npu_open_opts *)0)->cache_dir) == 128, "cache dir");
+_Static_assert(sizeof(((struct npu_open_opts *)0)->compile_opts) == 128, "compile opts");
 
 #endif /* NPU_MT6895_PROTO_H */

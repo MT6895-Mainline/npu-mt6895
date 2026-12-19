@@ -49,6 +49,37 @@ static int write_exact(const char *path, const void *buf, size_t len)
 	return ok ? 0 : -1;
 }
 
+static void print_tensor(const char *name, uint32_t i, const struct npu_tensor_desc *t)
+{
+	printf("  %s[%u] bytes=%" PRIu64 " valid=0x%x", name, i, t->bytes, t->flags);
+	if (t->flags & NPU_TENSOR_DTYPE)
+		printf(" dtype=%u", t->dtype);
+	if (t->flags & NPU_TENSOR_LAYOUT)
+		printf(" layout=%u", t->layout);
+	if (t->flags & NPU_TENSOR_PADDED_BYTES)
+		printf(" padded_bytes=%" PRIu64, t->padded_bytes);
+	if (t->flags & NPU_TENSOR_QUANTIZATION)
+		printf(" scale=%g zero_point=%d", t->scale, t->zero_point);
+	if (t->flags & NPU_TENSOR_SHAPE) {
+		printf(" shape=");
+		for (uint32_t d = 0; d < t->rank && d < NPU_MAX_DIMS; d++)
+			printf("%s%u", d ? "x" : "", t->dims[d]);
+	}
+	if (t->flags & NPU_TENSOR_PADDED_SHAPE) {
+		printf(" padded_shape=");
+		for (uint32_t d = 0; d < t->rank && d < NPU_MAX_DIMS; d++)
+			printf("%s%u", d ? "x" : "", t->padded_dims[d]);
+	}
+	putchar('\n');
+}
+
+static void print_caps(const char *name, const struct npu_backend_caps *caps)
+{
+	if (caps->flags)
+		printf("%s features=0x%x options=0x%x metadata=0x%x\n",
+		       name, caps->flags, caps->options, caps->metadata);
+}
+
 static void usage(const char *prog)
 {
 	fprintf(stderr,
@@ -63,7 +94,7 @@ static void usage(const char *prog)
 		"  --priority low|medium|high\n"
 		"  --boost <1..100>       Set boost hint\n"
 		"  --warmup <N>           Warmup runs during compilation\n"
-		"  --cache-dir <PATH>     Absolute directory for TFLite compile cache\n"
+		"  --cache-dir <PATH>     TFLite cache at " NPU_CACHE_DIR "\n"
 		"  --async                Submit via priority scheduler (npu_submit/npu_wait)\n",
 		prog, prog, prog);
 }
@@ -100,7 +131,7 @@ int main(int argc, char **argv)
 		       "backends=0x%x (dla=%d tflite=%d mvpu_cl=%d graph=%d edma=%d)\n"
 		       "flags=0x%x (dmabuf_direct=%d async_sched=%d open_fd=%d multi_opts=%d mvpu_batch=%d)\n"
 		       "mdla_cores=%u mvpu_cores=%u max_wg_size=%u max_io=%u "
-		       "max_models=%u max_sessions=%u max_jobs=%u\n",
+		       "max_models=%u max_sessions=%u max_jobs=%u max_workers=%u\n",
 		       c.proto_version,
 		       c.backends,
 		       !!(c.backends & NPU_BACKEND_DLA),
@@ -115,7 +146,12 @@ int main(int argc, char **argv)
 		       !!(c.flags & NPU_CAP_MULTI_OPTS_CACHE),
 		       !!(c.flags & NPU_CAP_MVPU_BATCH),
 		       c.mdla_cores, c.mvpu_cores, c.max_wg_size, c.max_io,
-		       c.max_models, c.max_sessions, c.max_jobs);
+		       c.max_models, c.max_sessions, c.max_jobs, c.max_workers);
+		print_caps("dla", &c.dla);
+		print_caps("tflite", &c.tflite);
+		print_caps("graph", &c.graph);
+		print_caps("mvpu", &c.mvpu);
+		print_caps("edma", &c.edma);
 		rc = 0;
 		goto out;
 	}
@@ -198,10 +234,14 @@ int main(int argc, char **argv)
 	}
 	printf("Model %s: %u input(s), %u output(s)\n",
 	       model_path, info.num_inputs, info.num_outputs);
+	printf("backend=0x%x accel=%u priority=%u vendor_priority=%u boost=%u requested=0x%x applied=0x%x ignored=0x%x\n",
+	       info.backend, info.options.effective.accel_mode, info.options.effective.priority,
+	       info.options.vendor_priority, info.options.effective.boost_hint, info.options.requested,
+	       info.options.applied, info.options.ignored);
 	for (uint32_t i = 0; i < info.num_inputs; i++)
-		printf("  input[%u]:  %" PRIu64 " bytes\n", i, info.inputs[i].bytes);
+		print_tensor("input", i, &info.inputs[i]);
 	for (uint32_t i = 0; i < info.num_outputs; i++)
-		printf("  output[%u]: %" PRIu64 " bytes\n", i, info.outputs[i].bytes);
+		print_tensor("output", i, &info.outputs[i]);
 
 	if (!strcmp(cmd, "info")) {
 		rc = 0;
@@ -225,50 +265,52 @@ int main(int argc, char **argv)
 
 	for (uint32_t i = 0; i < info.num_inputs; i++) {
 		size_t sz = (size_t)info.inputs[i].bytes;
-		int err = npu_alloc_dmabuf(ctx, sz, &in_fds[i]);
+		size_t capacity = (size_t)npu_tensor_storage_bytes(&info.inputs[i]);
+		int err = npu_alloc_dmabuf(ctx, capacity, &in_fds[i]);
 		if (err != NPU_OK) {
 			fprintf(stderr, "alloc input[%u]: %s\n", i, npu_strerror(err));
 			goto free_fds;
 		}
-		void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, in_fds[i], 0);
+		void *p = mmap(NULL, capacity, PROT_READ | PROT_WRITE, MAP_SHARED, in_fds[i], 0);
 		if (p == MAP_FAILED) {
 			perror("mmap input");
 			goto free_fds;
 		}
 		dmabuf_sync(in_fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-		if (zeros)
-			memset(p, 0, sz);
-		else if (read_exact(argv[idx + i], p, sz) != 0) {
+		if (zeros || capacity > sz)
+			memset(p, 0, capacity);
+		if (!zeros && read_exact(argv[idx + i], p, sz) != 0) {
 			dmabuf_sync(in_fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-			munmap(p, sz);
+			munmap(p, capacity);
 			goto free_fds;
 		}
 		dmabuf_sync(in_fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-		munmap(p, sz);
+		munmap(p, capacity);
 	}
 	for (uint32_t i = 0; i < info.num_outputs; i++) {
-		int err = npu_alloc_dmabuf(ctx, (size_t)info.outputs[i].bytes, &out_fds[i]);
+		int err = npu_alloc_dmabuf(ctx, (size_t)npu_tensor_storage_bytes(&info.outputs[i]), &out_fds[i]);
 		if (err != NPU_OK) {
 			fprintf(stderr, "alloc output[%u]: %s\n", i, npu_strerror(err));
 			goto free_fds;
 		}
 	}
 
-	uint64_t exec_us = 0;
+	struct npu_profile profile = {0};
 	int err;
 	if (use_async) {
 		uint64_t jid = 0;
-		err = npu_submit(sess, in_fds, info.num_inputs, out_fds, info.num_outputs, &jid);
+		err = npu_submit(sess, in_fds, info.num_inputs, out_fds, info.num_outputs, &jid, NULL);
 		if (err == NPU_OK)
-			err = npu_wait(sess, jid, 30000, &exec_us);
+			err = npu_wait(sess, jid, 30000, &profile);
 	} else {
-		err = npu_run(sess, in_fds, info.num_inputs, out_fds, info.num_outputs, &exec_us);
+		err = npu_run(sess, in_fds, info.num_inputs, out_fds, info.num_outputs, &profile);
 	}
 	if (err != NPU_OK) {
 		fprintf(stderr, "inference failed: %s\n", npu_strerror(err));
 		goto free_fds;
 	}
-	printf("Inference completed in %.3f ms\n", (double)exec_us / 1000.0);
+	printf("Inference queue=%" PRIu64 " us transfer=%" PRIu64 " us exec=%" PRIu64 " us\n",
+	       profile.queue_us, profile.transfer_us, profile.exec_us);
 
 	for (uint32_t i = 0; i < info.num_outputs; i++) {
 		size_t sz = (size_t)info.outputs[i].bytes;

@@ -78,6 +78,7 @@ struct neuron_adapter_api {
 	int  (*model_finish)(void *model);
 	int  (*comp_create)(void *model, void **comp);
 	void (*comp_free)(void *comp);
+	int  (*comp_set_priority)(void *comp, int priority);
 	int  (*comp_set_opt)(void *comp, const char *opt);
 	int  (*comp_finish)(void *comp);
 	int  (*mem_create_from_fd)(size_t size, int prot, int fd, size_t offset, void **mem);
@@ -94,7 +95,6 @@ struct neuron_adapter_api {
 struct graph_ctx {
 	void    *model;
 	void    *comp;
-	char    *cache_key;
 };
 
 static struct neuron_adapter_api g_na;
@@ -117,6 +117,7 @@ static int ensure_neuron_adapter_loaded(void)
 	g_na.model_finish            = must_sym(so, "NeuronModel_finish");
 	g_na.comp_create             = must_sym(so, "NeuronCompilation_create");
 	g_na.comp_free               = must_sym(so, "NeuronCompilation_free");
+	g_na.comp_set_priority       = dlsym(so, "NeuronCompilation_setPriority");
 	g_na.comp_set_opt            = dlsym(so, "NeuronCompilation_setOptimizationString");
 	g_na.comp_finish             = must_sym(so, "NeuronCompilation_finish");
 	g_na.mem_create_from_fd      = must_sym(so, "NeuronMemory_createFromFd");
@@ -140,6 +141,25 @@ static int ensure_neuron_adapter_loaded(void)
 	g_na.so = so;
 	fprintf(stderr, "npud: loaded %s for graph backend\n", g_cfg.graph_lib);
 	return NPU_OK;
+}
+
+static void load_graph(void)
+{
+	(void)ensure_neuron_adapter_loaded();
+}
+
+struct npu_backend_caps graph_caps(void)
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, load_graph);
+	struct npu_backend_caps caps = {0};
+	if (g_na.so) {
+		caps.flags = INFERENCE_FEATURES | NPU_CAP_NEURON | NPU_CAP_DMABUF_DIRECT;
+		caps.options = INFERENCE_OPTIONS | (g_na.comp_set_opt ? NPU_OPT_COMPILE_OPTS : 0);
+		caps.metadata = NPU_TENSOR_SHAPE | NPU_TENSOR_RANK | NPU_TENSOR_DTYPE |
+				NPU_TENSOR_QUANTIZATION | NPU_TENSOR_LAYOUT;
+	}
+	return caps;
 }
 
 /* ---- Minimal recursive-descent JSON parser for graph specs ---- */
@@ -306,6 +326,7 @@ struct g_opcode {
 
 struct g_tensor {
 	int      type;
+	uint32_t layout;
 	uint32_t rank;
 	uint32_t dims[MAX_GRAPH_RANK];
 	float    scale;
@@ -383,6 +404,13 @@ static int parse_tensor_obj(struct jcur *c, struct g_tensor *t)
 			char tname[32];
 			if (j_string(c, tname, sizeof(tname)) != 0) return -1;
 			t->type = parse_tensor_type(tname);
+		} else if (!strcmp(key, "layout")) {
+			char name[16];
+			if (j_string(c, name, sizeof(name))) return -1;
+			if (!strcmp(name, "NHWC")) t->layout = NPU_LAYOUT_NHWC;
+			else if (!strcmp(name, "NCHW")) t->layout = NPU_LAYOUT_NCHW;
+			else if (!strcmp(name, "FLAT")) t->layout = NPU_LAYOUT_FLAT;
+			else return -1;
 		} else if (!strcmp(key, "scale")) {
 			double v = 0;
 			if (j_number(c, &v) || v < 0 || v > FLT_MAX) return -1;
@@ -568,7 +596,22 @@ static int add_negated(void *model, int32_t *next_idx, const struct g_tensor *t,
 	return (int)result;
 }
 
-static struct graph_ctx *compile_graph(const struct g_spec *g)
+static bool valid_indices(const struct g_spec *g, const struct g_op *op)
+{
+	if (op->opcode_index >= g->num_opcodes || !op->num_in || !op->num_out ||
+	    op->num_in > MAX_OP_IO || op->num_out > MAX_OP_IO)
+		return false;
+	for (uint32_t k = 0; k < op->num_in; k++)
+		if (op->ins[k] >= g->num_tensors)
+			return false;
+	for (uint32_t k = 0; k < op->num_out; k++)
+		if (op->outs[k] >= g->num_tensors)
+			return false;
+	return true;
+}
+
+static struct graph_ctx *compile_graph(const struct g_spec *g, const struct npu_open_opts *opts,
+				       struct npu_option_status *options, int *status)
 {
 	void *model = NULL, *comp = NULL;
 	if (g_na.model_create(&model) != 0 || !model)
@@ -591,6 +634,10 @@ static struct graph_ctx *compile_graph(const struct g_spec *g)
 
 	for (uint32_t i = 0; i < g->num_ops; i++) {
 		const struct g_op *op = &g->ops[i];
+		if (!valid_indices(g, op)) {
+			*status = NPU_ERR_PROTO;
+			goto fail;
+		}
 		const struct g_opcode *oc = &g->opcodes[op->opcode_index];
 		int ntype = oc->custom_code[0] ? parse_op_code(oc->custom_code) : oc->builtin_code;
 		uint32_t ins[MAX_OP_IO + 2];
@@ -627,8 +674,15 @@ static struct graph_ctx *compile_graph(const struct g_spec *g)
 		goto fail;
 	if (g_na.comp_create(model, &comp) != 0 || !comp)
 		goto fail;
-	if (g_na.comp_set_opt)
-		(void)g_na.comp_set_opt(comp, "");
+	if (opts->priority && g_na.comp_set_priority &&
+	    !g_na.comp_set_priority(comp, vendor_priority(opts->priority)))
+		options->vendor_priority = vendor_priority(opts->priority);
+	if (g_na.comp_set_opt && !g_na.comp_set_opt(comp, opts->compile_opts))
+		options->applied |= NPU_OPT_COMPILE_OPTS;
+	if (finish_options(options, opts)) {
+		*status = NPU_ERR_UNSUPPORTED;
+		goto fail;
+	}
 	int crc = g_na.comp_finish(comp);
 	if (crc != 0) {
 		fprintf(stderr, "npud: NeuronCompilation_finish failed (%d)\n", crc);
@@ -683,7 +737,10 @@ static int tensor_desc(const struct g_tensor *t, struct npu_tensor_desc *desc)
 		bytes *= t->dims[i];
 	}
 	*desc = (struct npu_tensor_desc) {
-		.bytes = bytes, .dtype = dtype, .rank = t->rank,
+		.bytes = bytes, .dtype = dtype, .rank = t->rank, .layout = t->layout,
+		.flags = NPU_TENSOR_DTYPE | NPU_TENSOR_RANK | NPU_TENSOR_SHAPE |
+			 (quantized ? NPU_TENSOR_QUANTIZATION : 0) |
+			 (t->layout ? NPU_TENSOR_LAYOUT : 0),
 		.scale = t->scale, .zero_point = t->zero_point,
 	};
 	memcpy(desc->dims, t->dims, t->rank * sizeof(t->dims[0]));
@@ -700,14 +757,8 @@ static int graph_info(const struct g_spec *spec, struct npu_resp_info *info)
 	}
 	for (uint32_t i = 0; i < spec->num_ops; i++) {
 		const struct g_op *op = &spec->ops[i];
-		if (op->opcode_index >= spec->num_opcodes || !op->num_in || !op->num_out)
+		if (!valid_indices(spec, op))
 			return NPU_ERR_PROTO;
-		for (uint32_t k = 0; k < op->num_in; k++)
-			if (op->ins[k] >= spec->num_tensors)
-				return NPU_ERR_PROTO;
-		for (uint32_t k = 0; k < op->num_out; k++)
-			if (op->outs[k] >= spec->num_tensors)
-				return NPU_ERR_PROTO;
 		const struct g_opcode *oc = &spec->opcodes[op->opcode_index];
 		int code = oc->custom_code[0] ? parse_op_code(oc->custom_code) : oc->builtin_code;
 		if (code < 0)
@@ -742,61 +793,32 @@ static int graph_info(const struct g_spec *spec, struct npu_resp_info *info)
 	return NPU_OK;
 }
 
-/* Graph opens are serialized by g_graph_mu. Publish only fully compiled
- * instances, and use the same job/session references as file-backed models. */
-static int acquire_graph(struct session_entry *s, char **json, size_t len, bool cache,
+static int acquire_graph(struct session_entry *s, char **json, size_t len,
+			 const struct npu_open_opts *opts,
 			 const struct g_spec *spec, const struct npu_resp_info *info)
 {
-	size_t slot = MAX_MODEL_INSTANCES;
-	pthread_mutex_lock(&g_models_mu);
-	for (size_t i = 0; i < MAX_MODEL_INSTANCES; i++) {
-		struct model_entry *m = &g_models[i];
-		if (m->loading)
-			continue;
-		if (!m->rt) {
-			if (slot == MAX_MODEL_INSTANCES)
-				slot = i;
-			continue;
-		}
-		if (!cache || !m->is_graph || m->content_bytes != len)
-			continue;
-		struct graph_ctx *ctx = m->rt;
-		if (ctx->cache_key && !memcmp(ctx->cache_key, *json, len)) {
-			m->active_sessions++;
-			s->model_idx = i;
-			pthread_mutex_unlock(&g_models_mu);
-			return NPU_OK;
-		}
-	}
-	if (slot == MAX_MODEL_INSTANCES) {
-		pthread_mutex_unlock(&g_models_mu);
-		return NPU_ERR_LIMIT;
-	}
-	struct model_entry *m = &g_models[slot];
-	m->loading = true;
-	pthread_mutex_unlock(&g_models_mu);
+	struct npu_option_status options;
+	int rc = begin_options(&options, opts, graph_caps());
+	if (rc)
+		return rc;
+	struct model_entry *m;
+	rc = reserve_model(s, false, *json, len, npu_hash_bytes(*json, len), opts, &m);
+	if (rc != NPU_OK || !m)
+		return rc;
 
-	struct graph_ctx *ctx = compile_graph(spec);
-	pthread_mutex_lock(&g_models_mu);
-	m->loading = false;
-	if (ctx) {
-		if (cache) {
-			ctx->cache_key = *json;
-			*json = NULL;
-		}
-		m->is_graph = true;
-		m->is_tflite = false;
-		m->content_bytes = len;
+	rc = NPU_ERR_BACKEND;
+	m->rt = compile_graph(spec, opts, &options, &rc);
+	if (m->rt) {
+		*json = NULL; /* owned by the registry until the final release */
+		m->options = options;
 		m->num_inputs = info->num_inputs;
 		m->num_outputs = info->num_outputs;
 		memcpy(m->inputs, info->inputs, sizeof(m->inputs));
 		memcpy(m->outputs, info->outputs, sizeof(m->outputs));
-		m->active_sessions = 1;
-		m->rt = ctx;
-		s->model_idx = slot;
+		rc = NPU_OK;
 	}
-	pthread_mutex_unlock(&g_models_mu);
-	return ctx ? NPU_OK : NPU_ERR_BACKEND;
+	publish_model(s, m, rc);
+	return rc;
 }
 
 void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
@@ -812,7 +834,15 @@ void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
 		rc = NPU_ERR_FDS;
 		goto done;
 	}
-	if (req->flags > 1 || !req->alloc_bytes ||
+	struct npu_open_opts opts = {0};
+	if (req->flags) {
+		if (req->flags != sizeof(req->opts))
+			goto done;
+		npu_decode_opts(&opts, &req->opts);
+		if (npu_validate_opts(&opts))
+			goto done;
+	}
+	if (!req->alloc_bytes ||
 	    req->alloc_bytes > MAX_GRAPH_JSON_BYTES)
 		goto done;
 	size_t len = (size_t)req->alloc_bytes;
@@ -839,15 +869,12 @@ void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
 	rc = graph_info(spec, &resp.payload.info);
 	if (rc != NPU_OK)
 		goto done;
-	rc = ensure_neuron_adapter_loaded();
-	if (rc != NPU_OK)
-		goto done;
 	s = alloc_session_slot(cidx);
 	if (!s) {
 		rc = NPU_ERR_LIMIT;
 		goto done;
 	}
-	rc = acquire_graph(s, &json, len, req->flags != 0, spec, &resp.payload.info);
+	rc = acquire_graph(s, &json, len, &opts, spec, &resp.payload.info);
 	if (rc == NPU_OK)
 		fill_info(&resp.payload.info, s, &g_models[s->model_idx]);
 done:
@@ -863,7 +890,8 @@ done:
 	send_resp(cfd, &resp, NULL, 0);
 }
 
-int graph_run_model(struct model_entry *m, const int *fds, size_t nfds)
+int graph_run_model(struct model_entry *m, const int *fds, size_t nfds,
+		    struct npu_profile *profile)
 {
 	struct graph_ctx *ctx = m->rt;
 	void *exec = NULL;
@@ -884,7 +912,10 @@ int graph_run_model(struct model_entry *m, const int *fds, size_t nfds)
 		if (rc != 0)
 			goto done;
 	}
+	uint64_t start = now_us();
 	int rc = g_na.exec_compute(exec);
+	profile->exec_us = now_us() - start;
+	profile->flags |= NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER;
 	if (rc == 0)
 		status = NPU_OK;
 	else
@@ -903,7 +934,6 @@ void graph_release_model(struct model_entry *m)
 	struct graph_ctx *ctx = m->rt;
 	g_na.comp_free(ctx->comp);
 	g_na.model_free(ctx->model);
-	free(ctx->cache_key);
 	free(ctx);
 	m->rt = NULL;
 	m->is_graph = false;

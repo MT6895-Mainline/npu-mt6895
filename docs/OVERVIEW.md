@@ -11,7 +11,7 @@ Debian app (glibc, video group, no sudo)
        ▼  /run/npu-mt6895/npu.sock  (root:video 0660, systemd socket activated)
 npud (bionic, root / CAP_SYS_RAWIO, exclusive /dev/apusys, 30s idle exit)
   ├─ npud.c            (one ordered worker per connection, up to 32 clients)
-  ├─ scheduler.c       (64 slots shared by synchronous and asynchronous inference)
+  ├─ scheduler.c       (two workers by default and 64 shared inference slots)
   ├─ backend_neuron.c  (.dla via libneuron_runtime.5.so, zero-copy fd>=0)
   ├─ backend_tflite.c  (.tflite via libtflite_mtk.so + deep fusion / low latency / cache_dir)
   ├─ backend_mvpu.c    (MVPU OpenCL 1.2 + Batch via libmvpu_runtime.so)
@@ -65,6 +65,23 @@ test-npu /run/npu-mt6895/npu.sock /opt/npu-models/unet_bayer_fast_npu.tflite
 - Waiting from a different session or connection left the result available to the owner. Closing a session with 64 outstanding DLA jobs let another client submit once those jobs finished, while the first connection remained open. Idle exit returned the 180 MiB VLM allocation to zero.
 - Pending bring-up items
   - Full `s2idle` suspend/resume retest for MVPU.
+
+## API verification on Redmi K50, 2026-12-20
+
+- An isolated daemon reported all five backends, two MDLA cores and 64 job slots. Five DLA submissions produced five epoll notifications. Four completed and the fifth was canceled while queued. Each result could be collected once.
+- The TFLite UINT8 RELU test exposed shape `1×64×64×4`, scale `0.125` and zero point `128`. All 16,384 output codes matched the reference. The FP32 TFLite model, direct and forced-copy DLA paths, JSON graphs and EDMA operations also passed.
+- MVPU `vec_mix` produced zero mismatches for both a single launch and a native two-launch batch. The APU watchdog interrupt count remained zero.
+
+### Worker pool measurements
+
+On the K50, two private instances of each model ran ten pairs of asynchronous inferences after warmup. The table gives mean wall time from submitting the first job to collecting both results. All outputs matched their serial references byte for byte.
+
+| Model | `--workers 1` | Default (2) |
+| --- | ---: | ---: |
+| DLA, `quantize_mtk_0.00246_1800-360620_singleinput_bs1_1285.dla` | 92.62 ms | 60.83 ms |
+| TFLite, `unet_bayer_fast_npu.tflite` | 118.89 ms | 70.57 ms |
+
+These timings cover one run on this device. Sessions sharing a cached instance still serialize.
 
 ## Troubleshooting
 

@@ -4,7 +4,7 @@
 
 ```c
 int npu_edma_run(npu_ctx *ctx, int src_fd, int dst_fd,
-                 const struct npu_edma_desc *desc, uint64_t *out_exec_us);
+                 const struct npu_edma_desc *desc, struct npu_profile *profile);
 ```
 
 Use separate source and destination DMA-BUFs. Set `width` and `height` to the input dimensions in pixels. Both strides are **bytes per row**. A zero stride selects the minimum pitch for that plane. Initialize all unused fields to zero.
@@ -18,7 +18,7 @@ Use separate source and destination DMA-BUFs. Set `width` and `height` to the in
 
 For Bayer conversion the minimum source pitch is `width × bits / 8` and the minimum destination pitch is `width / 2 × 8`. The destination has `height / 2` rows. The descriptor generator counts horizontal pixel pairs internally. Pass the full image width to the public API.
 
-The daemon checks each plane through its last active byte before importing either FD. PAD and Bayer operations accept active row lengths up to 65535 bytes. Invalid dimensions, unsupported formats and insufficient capacity return an error. A failed hardware submission can leave partial output, so only use the destination after `NPU_OK`.
+The daemon checks each plane through its last active byte before importing either FD. It validates the full 64-bit device address and length for both imports and the descriptor allocation before encoding 32-bit addresses. A zero address or a span crossing the 4 GiB boundary returns `NPU_ERR_SIZE` before submission. PAD and Bayer operations accept active row lengths up to 65535 bytes. Invalid dimensions, unsupported formats and insufficient capacity return an error. A failed hardware submission can leave partial output, so only use the destination after `NPU_OK`.
 
 ## Device verification
 

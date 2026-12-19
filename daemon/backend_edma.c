@@ -164,10 +164,8 @@ struct edma_api {
 
 static struct edma_api g_edma;
 
-static int ensure_edma_loaded(void)
+static int resolve_edma(void)
 {
-	if (g_edma.session)
-		return NPU_OK;
 
 	void *mdw = dlopen("libapu_mdw.so", RTLD_NOW | RTLD_GLOBAL);
 	if (!mdw) {
@@ -230,10 +228,32 @@ static int ensure_edma_loaded(void)
 		return NPU_ERR_BACKEND;
 	}
 
+	return NPU_OK;
+}
+
+static void load_edma(void)
+{
+	(void)resolve_edma();
+}
+
+struct npu_backend_caps edma_caps(void)
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, load_edma);
+	return (struct npu_backend_caps) {
+		.flags = g_edma.edma_so ? NPU_CAP_PROFILE | NPU_CAP_DMABUF_DIRECT : 0,
+	};
+}
+
+static int ensure_edma_loaded(void)
+{
+	if (g_edma.session)
+		return NPU_OK;
+	if (!edma_caps().flags)
+		return NPU_ERR_BACKEND;
 	g_edma.session = g_edma.session_create();
 	if (!g_edma.session) {
 		fprintf(stderr, "npud: apusysSession_createInstance failed\n");
-		edma_release_all();
 		return NPU_ERR_BACKEND;
 	}
 	uint8_t meta[64] = {0};
@@ -245,16 +265,15 @@ static int ensure_edma_loaded(void)
 }
 
 static int edma_submit_2buf(void *hdr, void *desc_mem, void *desc_cb,
-			    uint32_t dnum, uint32_t dsize)
+			    uint32_t dnum, uint32_t dsize, struct npu_profile *profile)
 {
-	uint32_t desc_iova = (uint32_t)(g_edma.mem_get_info(g_edma.session, desc_mem, 1) & 0xffffffffu);
 	memcpy(desc_cb, desc_mem, dsize);
 
 	uint8_t *h = (uint8_t *)hdr;
-	memset(h, 0, 0x15);
+	uint32_t desc_iova;
+	memcpy(&desc_iova, h + 0x0c, sizeof(desc_iova));
 	uint32_t dnum_le = dnum;
 	memcpy(h + 0x08, &dnum_le, sizeof(dnum_le));
-	memcpy(h + 0x0c, &desc_iova, sizeof(desc_iova));
 	h[0x14] = 1;
 
 	if (g_edma.mem_flush)
@@ -276,7 +295,11 @@ static int edma_submit_2buf(void *hdr, void *desc_mem, void *desc_cb,
 	if (rc == 0) rc = g_edma.add_cmdbuf(sub, desc_cb, 1);
 	if (rc == 0) rc = g_edma.sub_set_param(sub, 0, 0x55);
 	if (rc == 0) rc = g_edma.cmd_build(cmd);
-	if (rc == 0) rc = g_edma.cmd_run(cmd);
+	if (rc == 0) {
+		uint64_t start = now_us();
+		rc = g_edma.cmd_run(cmd);
+		profile->exec_us += now_us() - start;
+	}
 	if (rc != 0)
 		fprintf(stderr, "npud: EDMA submit failed rc=%d (dnum=%u dsize=%u iova=0x%x)\n",
 			rc, dnum, dsize, desc_iova);
@@ -362,7 +385,7 @@ static int validate_layout(struct npu_edma_desc *d, uint64_t src_size, uint64_t 
 enum { COPY_CHUNK = 32768, COPY_BATCH = 128, DATA_DESC_BYTES = 64 };
 
 static int copy_rows(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
-		     void *hdr, void *desc_buf, void *desc_cb)
+		     void *hdr, void *desc_buf, void *desc_cb, struct npu_profile *profile)
 {
 	uint32_t bytes = d->width * d->bpp, rows = d->height;
 	if (d->src_stride == bytes && d->dst_stride == bytes) {
@@ -387,7 +410,7 @@ static int copy_rows(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
 			x += len;
 			if (count == COPY_BATCH || (x == bytes && y + 1 == rows)) {
 				if (edma_submit_2buf(hdr, desc_buf, desc_cb, count,
-						     count * DATA_DESC_BYTES) != 0)
+						     count * DATA_DESC_BYTES, profile) != 0)
 					return -1;
 				count = 0;
 			}
@@ -403,7 +426,7 @@ static int copy_rows(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
 enum { ROT_TILE = 64, ROT_BYTES = 320, ROT_BATCH = 32 };
 
 static int rotate_tiles(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
-			void *hdr, void *desc_buf, void *desc_cb)
+			void *hdr, void *desc_buf, void *desc_cb, struct npu_profile *profile)
 {
 	uint32_t count = 0;
 	for (uint32_t y = 0; y < d->height; y += ROT_TILE) {
@@ -428,7 +451,7 @@ static int rotate_tiles(const struct npu_edma_desc *d, uint32_t src, uint32_t ds
 					   d->dst_stride, d->bpp, w, h, tile);
 			count++;
 			if (count == ROT_BATCH || (x + w == d->width && y + h == d->height)) {
-				if (edma_submit_2buf(hdr, desc_buf, desc_cb, 2 * count, count * ROT_BYTES))
+				if (edma_submit_2buf(hdr, desc_buf, desc_cb, 2 * count, count * ROT_BYTES, profile))
 					return -1;
 				count = 0;
 			}
@@ -437,10 +460,14 @@ static int rotate_tiles(const struct npu_edma_desc *d, uint32_t src, uint32_t ds
 	return 0;
 }
 
-void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
+void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, uint64_t queue_us)
 {
 	struct npu_resp resp;
 	struct npu_edma_desc d = req->edma;
+	struct npu_profile profile = {
+		.queue_us = queue_us,
+		.flags = NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER,
+	};
 	void *src_host = NULL, *dst_host = NULL;
 	void *hdr = NULL, *desc_buf = NULL, *desc_cb = NULL;
 
@@ -473,11 +500,9 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
 		init_resp(&resp, NPU_ERR_BACKEND);
 		goto done;
 	}
-	uint32_t src_iova = (uint32_t)(g_edma.mem_get_info(g_edma.session, src_host, 1) & 0xffffffffu);
-	uint32_t dst_iova = (uint32_t)(g_edma.mem_get_info(g_edma.session, dst_host, 1) & 0xffffffffu);
-
-	if ((uint64_t)src_iova + src_sz > (1ULL << 32) ||
-	    (uint64_t)dst_iova + dst_sz > (1ULL << 32)) {
+	uint32_t src_iova, dst_iova;
+	if (!edma_iova32(g_edma.mem_get_info(g_edma.session, src_host, 1), src_sz, &src_iova) ||
+	    !edma_iova32(g_edma.mem_get_info(g_edma.session, dst_host, 1), dst_sz, &dst_iova)) {
 		init_resp(&resp, NPU_ERR_SIZE);
 		goto done;
 	}
@@ -562,14 +587,23 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
 		goto done;
 	}
 
+	/* All batches use this same allocation. Validate the entire descriptor
+	 * buffer before submitting any part of the operation. */
+	uint32_t desc_iova;
+	if (!edma_iova32(g_edma.mem_get_info(g_edma.session, desc_buf, 1), dsize, &desc_iova)) {
+		init_resp(&resp, NPU_ERR_SIZE);
+		goto done;
+	}
+	memset(hdr, 0, 0x15);
+	memcpy((uint8_t *)hdr + 0x0c, &desc_iova, sizeof(desc_iova));
+
 	if (d.op == NPU_EDMA_COPY || d.op == NPU_EDMA_ROTATE) {
-		uint64_t start = now_us();
 		if (d.op == NPU_EDMA_COPY)
-			rc = copy_rows(&d, src_iova, dst_iova, hdr, desc_buf, desc_cb);
+			rc = copy_rows(&d, src_iova, dst_iova, hdr, desc_buf, desc_cb, &profile);
 		else
-			rc = rotate_tiles(&d, src_iova, dst_iova, hdr, desc_buf, desc_cb);
+			rc = rotate_tiles(&d, src_iova, dst_iova, hdr, desc_buf, desc_cb, &profile);
 		init_resp(&resp, rc ? NPU_ERR_BACKEND : NPU_OK);
-		resp.exec_us = now_us() - start;
+		resp.profile = profile;
 		goto done;
 	}
 	int frc = -1;
@@ -588,15 +622,9 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
 		goto done;
 	}
 
-	uint64_t t0 = now_us();
-	int src = edma_submit_2buf(hdr, desc_buf, desc_cb, dnum, dsize);
-	uint64_t elapsed = now_us() - t0;
-	if (src != 0) {
-		init_resp(&resp, NPU_ERR_BACKEND);
-	} else {
-		init_resp(&resp, NPU_OK);
-		resp.exec_us = elapsed;
-	}
+	int result = edma_submit_2buf(hdr, desc_buf, desc_cb, dnum, dsize, &profile);
+	init_resp(&resp, result ? NPU_ERR_BACKEND : NPU_OK);
+	resp.profile = profile;
 
 done:
 	if (desc_buf && g_edma.mem_free)

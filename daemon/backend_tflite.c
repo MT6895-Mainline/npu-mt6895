@@ -4,6 +4,9 @@
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <linux/dma-buf.h>
 #include <stdio.h>
 #include <string.h>
@@ -63,7 +66,6 @@ struct tfl_api {
 	int  (*options_set_deep_fusion)(void *opt, bool enable);
 	int  (*options_set_low_latency)(void *opt, bool enable);
 	int  (*options_set_exec_priority)(void *opt, int priority);
-	int  (*options_set_disallow_cpu)(void *opt, bool disallow);
 	int  (*options_set_cache_dir)(void *opt, const char *dir);
 	int  (*options_set_compile_opts)(void *opt, const char *opts);
 	int  (*options_set_warmup_runs)(void *opt, uint32_t runs);
@@ -132,7 +134,6 @@ static int ensure_tflite_loaded(void)
 	g_tfl.options_set_deep_fusion       = dlsym(so, "ANeuroPilotTFLiteOptions_setDeepFusion");
 	g_tfl.options_set_low_latency       = dlsym(so, "ANeuroPilotTFLiteOptions_setLowLatency");
 	g_tfl.options_set_exec_priority     = dlsym(so, "ANeuroPilotTFLiteOptions_setExecutionPriority");
-	g_tfl.options_set_disallow_cpu      = dlsym(so, "ANeuroPilotTFLiteOptions_setDisallowNnApiCpu");
 	g_tfl.options_set_cache_dir         = dlsym(so, "ANeuroPilotTFLiteOptions_setCacheDir");
 	g_tfl.options_set_compile_opts      = dlsym(so, "ANeuroPilotTFLiteOptions_setCompileOptionByString");
 	g_tfl.options_set_warmup_runs       = dlsym(so, "ANeuroPilotTFLiteOptions_setWarmupRuns");
@@ -166,6 +167,39 @@ static int ensure_tflite_loaded(void)
 	return 0;
 }
 
+static void load_tflite(void)
+{
+	(void)ensure_tflite_loaded();
+}
+
+struct npu_backend_caps tflite_caps(void)
+{
+	static pthread_once_t once = PTHREAD_ONCE_INIT;
+	pthread_once(&once, load_tflite);
+	struct npu_backend_caps caps = {0};
+	if (!g_tfl.so)
+		return caps;
+	caps.flags = INFERENCE_FEATURES | NPU_CAP_OPEN_FD | NPU_CAP_CPU;
+	caps.options = INFERENCE_OPTIONS;
+	caps.metadata = NPU_TENSOR_RANK | NPU_TENSOR_SHAPE | NPU_TENSOR_DTYPE |
+			NPU_TENSOR_QUANTIZATION;
+	if (!tflite_has_adapter())
+		return caps;
+	caps.flags |= NPU_CAP_NEURON;
+	caps.options |= NPU_OPT_DISABLE_FP16 | NPU_OPT_BOOST_HINT;
+	/* DISALLOW_NNAPI_CPU cannot enforce full delegation to Neuron. */
+	if (g_tfl.options_set_deep_fusion) caps.options |= NPU_OPT_DEEP_FUSION;
+	if (g_tfl.options_set_low_latency) caps.options |= NPU_OPT_LOW_LATENCY;
+	if (g_tfl.options_set_boost_duration) caps.options |= NPU_OPT_BOOST_DURATION;
+	if (g_tfl.options_set_warmup_runs) caps.options |= NPU_OPT_WARMUP_RUNS;
+	if (g_tfl.options_set_max_exec_timeout) caps.options |= NPU_OPT_EXEC_TIMEOUT;
+	if (g_tfl.options_set_max_compile_timeout) caps.options |= NPU_OPT_COMPILE_TIMEOUT;
+	if (g_tfl.options_set_max_partitions) caps.options |= NPU_OPT_MAX_PARTITIONS;
+	if (g_tfl.options_set_cache_dir) caps.options |= NPU_OPT_CACHE_DIR;
+	if (g_tfl.options_set_compile_opts) caps.options |= NPU_OPT_COMPILE_OPTS;
+	return caps;
+}
+
 static int fill_tfl_tensors(void *rt, int btype, uint32_t count,
 			    struct npu_tensor_desc *descs, const char *id)
 {
@@ -183,104 +217,105 @@ static int fill_tfl_tensors(void *rt, int btype, uint32_t count,
 		descs[i].bytes = sz;
 		if (g_tfl.get_tensor_type(rt, btype, (int32_t)i, &type) == 0)
 			descs[i].dtype = map_tfl_dtype(type);
+		if (descs[i].dtype != NPU_DTYPE_UNKNOWN)
+			descs[i].flags |= NPU_TENSOR_DTYPE;
 		if (g_tfl.get_tensor_rank(rt, btype, (int32_t)i, &rank) == 0 &&
 		    rank > 0 && rank <= (int32_t)NPU_MAX_DIMS) {
 			descs[i].rank = (uint32_t)rank;
+			descs[i].flags |= NPU_TENSOR_RANK;
 			if (g_tfl.get_tensor_dims(rt, btype, (int32_t)i, dims) == 0) {
-				for (int32_t d = 0; d < rank; d++)
-					descs[i].dims[d] = (dims[d] > 0) ? (uint32_t)dims[d] : 0u;
+				int32_t d = 0;
+				while (d < rank && dims[d] > 0)
+					d++;
+				if (d == rank) {
+					memcpy(descs[i].dims, dims, (size_t)rank * sizeof(*dims));
+					descs[i].flags |= NPU_TENSOR_SHAPE;
+				}
 			}
 		}
 	}
 	return 0;
 }
 
-static bool is_safe_abs_path(const char *s, size_t max_len)
+/* The launcher supplies a private /tmp. Neither clients nor symlinks
+ * choose the directory in which the vendor library writes its cache. */
+static bool prepare_cache_dir(void)
 {
-	if (!s[0] || !memchr(s, '\0', max_len))
+	if (mkdir(NPU_CACHE_DIR, 0700) && errno != EEXIST)
 		return false;
-	return s[0] == '/' && !strstr(s, "..");
+	int fd = open(NPU_CACHE_DIR, O_DIRECTORY | O_NOFOLLOW | O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	struct stat st;
+	bool ok = !fstat(fd, &st) && st.st_uid == geteuid() && !(st.st_mode & 0077);
+	close(fd);
+	return ok;
 }
 
-static void apply_tfl_options(void *opt, const struct npu_open_opts *opts,
-			      char cache_buf[128], char comp_buf[128])
+static int apply_tfl_options(void *opt, const struct npu_open_opts *opts,
+			     struct npu_option_status *status)
 {
-	int accel = TFL_ACCEL_NEURON;
-	bool allow_fp16 = true;
-	uint8_t boost = 100;
+	/* Clear the stock NNAPI default before selecting Neuron. */
+	bool cpu = status->effective.accel_mode == NPU_ACCEL_CPU;
+	if (g_tfl.options_set_accel_mode(opt, TFL_ACCEL_CPU) ||
+	    (!cpu && g_tfl.options_set_accel_mode(opt, TFL_ACCEL_NEURON)) ||
+	    g_tfl.options_set_use_ahwb(opt, false) || g_tfl.options_set_use_ion(opt, false))
+		return NPU_ERR_BACKEND;
+	if (cpu)
+		return finish_options(status, opts);
 
-	if (opts) {
-		if (opts->accel_mode == NPU_ACCEL_CPU)
-			accel = TFL_ACCEL_CPU;
-		if (opts->flags & NPU_OPT_DISABLE_FP16)
-			allow_fp16 = false;
-		if (opts->boost_hint >= 1 && opts->boost_hint <= 100)
-			boost = (uint8_t)opts->boost_hint;
+	bool fp16 = !opts || !(opts->flags & NPU_OPT_DISABLE_FP16);
+	if (!g_tfl.options_set_allow_fp16(opt, fp16))
+		status->applied |= NPU_OPT_DISABLE_FP16;
+	uint8_t boost = opts && opts->boost_hint ? (uint8_t)opts->boost_hint : 100;
+	if (!g_tfl.options_set_boost_hint(opt, boost)) {
+		status->applied |= NPU_OPT_BOOST_HINT;
+		status->effective.boost_hint = boost;
 	}
-
-	/* Clear default NNAPI flag (opt+0x2=1) before enabling Neuron mode (opt+0x6c=1). */
-	g_tfl.options_set_accel_mode(opt, TFL_ACCEL_CPU);
-	if (accel != TFL_ACCEL_CPU)
-		g_tfl.options_set_accel_mode(opt, accel);
-	g_tfl.options_set_allow_fp16(opt, allow_fp16);
-	g_tfl.options_set_use_ahwb(opt, false);
-	g_tfl.options_set_use_ion(opt, false);
-	g_tfl.options_set_boost_hint(opt, boost);
-
 	if (!opts)
-		return;
-	if ((opts->flags & NPU_OPT_DEEP_FUSION) && g_tfl.options_set_deep_fusion)
-		g_tfl.options_set_deep_fusion(opt, true);
-	if ((opts->flags & NPU_OPT_LOW_LATENCY) && g_tfl.options_set_low_latency)
-		g_tfl.options_set_low_latency(opt, true);
-	if ((opts->flags & NPU_OPT_DISALLOW_CPU) && g_tfl.options_set_disallow_cpu)
-		g_tfl.options_set_disallow_cpu(opt, true);
-	if (opts->boost_duration_ms && g_tfl.options_set_boost_duration)
-		g_tfl.options_set_boost_duration(opt, opts->boost_duration_ms);
-	if (opts->priority && g_tfl.options_set_exec_priority)
-		g_tfl.options_set_exec_priority(opt, vendor_priority(opts->priority));
-	if (opts->warmup_runs && g_tfl.options_set_warmup_runs)
-		g_tfl.options_set_warmup_runs(opt, opts->warmup_runs);
-	if (opts->exec_timeout_ms && g_tfl.options_set_max_exec_timeout)
-		g_tfl.options_set_max_exec_timeout(opt, (uint64_t)opts->exec_timeout_ms * 1000000ULL);
-	if (opts->compile_timeout_ms && g_tfl.options_set_max_compile_timeout)
-		g_tfl.options_set_max_compile_timeout(opt, (uint64_t)opts->compile_timeout_ms * 1000000ULL);
-	if (opts->max_partitions && g_tfl.options_set_max_partitions)
-		g_tfl.options_set_max_partitions(opt, (int)opts->max_partitions);
-	/* setCacheDir / setCompileOptionByString store raw pointers; keep buffers alive until createAdv returns. */
-	if (opts->cache_dir[0] && g_tfl.options_set_cache_dir &&
-	    is_safe_abs_path(opts->cache_dir, sizeof(opts->cache_dir))) {
-		memcpy(cache_buf, opts->cache_dir, sizeof(opts->cache_dir));
-		cache_buf[127] = '\0';
-		g_tfl.options_set_cache_dir(opt, cache_buf);
-	}
-	if (opts->compile_opts[0] && g_tfl.options_set_compile_opts &&
-	    memchr(opts->compile_opts, '\0', sizeof(opts->compile_opts))) {
-		memcpy(comp_buf, opts->compile_opts, sizeof(opts->compile_opts));
-		comp_buf[127] = '\0';
-		g_tfl.options_set_compile_opts(opt, comp_buf);
-	}
+		return finish_options(status, opts);
+
+	if (opts->priority && g_tfl.options_set_exec_priority &&
+	    !g_tfl.options_set_exec_priority(opt, vendor_priority(opts->priority)))
+		status->vendor_priority = vendor_priority(opts->priority);
+#define APPLY(bit, setter, value) do { \
+	if ((status->requested & (bit)) && g_tfl.setter && !g_tfl.setter(opt, (value))) \
+		status->applied |= (bit); \
+} while (0)
+	APPLY(NPU_OPT_DEEP_FUSION, options_set_deep_fusion, true);
+	APPLY(NPU_OPT_LOW_LATENCY, options_set_low_latency, true);
+	APPLY(NPU_OPT_BOOST_DURATION, options_set_boost_duration, opts->boost_duration_ms);
+	APPLY(NPU_OPT_WARMUP_RUNS, options_set_warmup_runs, opts->warmup_runs);
+	APPLY(NPU_OPT_EXEC_TIMEOUT, options_set_max_exec_timeout, opts->exec_timeout_ms * 1000000ULL);
+	APPLY(NPU_OPT_COMPILE_TIMEOUT, options_set_max_compile_timeout, opts->compile_timeout_ms * 1000000ULL);
+	APPLY(NPU_OPT_MAX_PARTITIONS, options_set_max_partitions, (int)opts->max_partitions);
+	/* The options object borrows both strings through createAdv. */
+	if (opts->cache_dir[0] && prepare_cache_dir())
+		APPLY(NPU_OPT_CACHE_DIR, options_set_cache_dir, NPU_CACHE_DIR);
+	APPLY(NPU_OPT_COMPILE_OPTS, options_set_compile_opts, opts->compile_opts);
+#undef APPLY
+	return finish_options(status, opts);
 }
 
 int tflite_load_model(struct model_entry *m, const struct npu_open_opts *opts)
 {
-	/* Without the adapter the stock delegate falls back to Android NNAPI,
-	 * which is absent in our chroot and crashes during createAdv. */
-	if ((!opts || opts->accel_mode != NPU_ACCEL_CPU) && !tflite_has_adapter()) {
-		fprintf(stderr, "npud: missing TFLite Neuron adapter\n");
-		return NPU_ERR_BACKEND;
-	}
-	if (ensure_tflite_loaded() != 0)
-		return NPU_ERR_BACKEND;
+	struct npu_backend_caps caps = tflite_caps();
+	if (opts && opts->accel_mode == NPU_ACCEL_CPU)
+		caps.options &= INFERENCE_OPTIONS;
+	int status = begin_options(&m->options, opts, caps);
+	if (status)
+		return status;
 
 	void *opt = NULL;
 	if (g_tfl.options_create(&opt) != 0 || !opt) {
 		fprintf(stderr, "npud: ANeuroPilotTFLiteOptions_create failed\n");
 		return NPU_ERR_BACKEND;
 	}
-	char cache_buf[128] = {0};
-	char comp_buf[128] = {0};
-	apply_tfl_options(opt, opts, cache_buf, comp_buf);
+	status = apply_tfl_options(opt, opts, &m->options);
+	if (status) {
+		g_tfl.options_free(opt);
+		return status;
+	}
 
 	void *rt = NULL;
 	int rc = g_tfl.create_adv(&rt, m->path, opt);
@@ -304,22 +339,25 @@ int tflite_load_model(struct model_entry *m, const struct npu_open_opts *opts)
 		return NPU_ERR_BACKEND;
 	}
 
+	tflite_read_quantization(m, (uint32_t)ni, (uint32_t)no);
 	m->num_inputs = (uint32_t)ni;
 	m->num_outputs = (uint32_t)no;
 	m->rt = rt;
-	fprintf(stderr, "npud: loaded TFLite model '%s' (%u in, %u out, Neuron/MDLA)\n",
+	fprintf(stderr, "npud: loaded TFLite model '%s' (%u in, %u out)\n",
 		m->id, m->num_inputs, m->num_outputs);
 	return NPU_OK;
 }
 
 int tflite_run_model(struct model_entry *m, const int *fds, size_t nfds,
-		     void **mapped, size_t *map_len, int *status_out)
+		     void **mapped, size_t *map_len, int *status_out,
+		     struct npu_profile *profile)
 {
 	*status_out = NPU_OK;
 	if (map_dmabuf_tensors(m, fds, nfds, mapped, map_len) != 0) {
 		*status_out = NPU_ERR_IO;
 		return -1;
 	}
+	uint64_t start = now_us();
 	for (uint32_t i = 0; i < m->num_inputs; i++) {
 		sync_buf(fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
 		int trc = g_tfl.set_input_data(m->rt, (int32_t)i, mapped[i],
@@ -331,11 +369,15 @@ int tflite_run_model(struct model_entry *m, const int *fds, size_t nfds,
 			return trc;
 		}
 	}
+	profile->transfer_us = now_us() - start;
+	start = now_us();
 	int rc = g_tfl.invoke(m->rt);
+	profile->exec_us = now_us() - start;
 	if (rc != 0) {
 		fprintf(stderr, "npud: ANeuroPilotTFLite_invoke('%s') failed (%d)\n", m->id, rc);
 		return rc;
 	}
+	start = now_us();
 	for (uint32_t i = 0; i < m->num_outputs; i++) {
 		int fd = fds[m->num_inputs + i];
 		sync_buf(fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
@@ -348,6 +390,8 @@ int tflite_run_model(struct model_entry *m, const int *fds, size_t nfds,
 			return trc;
 		}
 	}
+	profile->transfer_us += now_us() - start;
+	profile->flags |= NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER;
 	return 0;
 }
 
