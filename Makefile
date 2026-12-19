@@ -31,8 +31,8 @@ $(BUILD_DIR)/libnpu-mt6895.a: $(BUILD_DIR)/npu_client.o
 $(BUILD_DIR)/npu-cli: tools/npu_cli.c $(BUILD_DIR)/libnpu-mt6895.a include/npu_mt6895.h include/npu_proto.h
 	$(HOST_CC) $(CFLAGS) $< $(BUILD_DIR)/libnpu-mt6895.a -o $@
 
-$(BUILD_DIR)/test-npu: tests/test_npu.c $(BUILD_DIR)/libnpu-mt6895.a include/npu_mt6895.h include/npu_proto.h
-	$(HOST_CC) $(CFLAGS) $< $(BUILD_DIR)/libnpu-mt6895.a -o $@
+$(BUILD_DIR)/test-npu: tests/test_npu.c tests/test_backends.c $(BUILD_DIR)/libnpu-mt6895.a include/npu_mt6895.h include/npu_proto.h
+	$(HOST_CC) $(CFLAGS) tests/test_npu.c tests/test_backends.c $(BUILD_DIR)/libnpu-mt6895.a -lm -o $@
 
 DAEMON_SRCS := daemon/npud.c daemon/ipc.c daemon/scheduler.c daemon/backend_neuron.c \
 	       daemon/backend_tflite.c daemon/backend_mvpu.c \

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Exercise the public client, SCM_RIGHTS transport and npud together on Linux."""
 import ctypes as c
+import json
 import os
 from pathlib import Path
 import socket
@@ -29,6 +30,50 @@ close = api('close', None, ptr)
 get_caps = api('get_caps', c.c_int, ptr, ptr)
 submit = api('submit', c.c_int, ptr, ptr, size, ptr, size, ptr)
 wait = api('wait', c.c_int, ptr, u64, c.c_int, ptr)
+edma = api('edma_run', c.c_int, ptr, c.c_int, c.c_int, ptr, ptr)
+open_graph = api('open_graph_json', ptr, ptr, c.c_char_p, size, c.c_int)
+last_error = api('last_error', c.c_int, ptr)
+
+
+def check_backend_validation(ctx, src, dst):
+    # The daemon must reject impossible geometry before loading vendor libraries.
+    def check(op, w, h, si, so, bpp, angle=0, pad=(0, 0, 0, 0), expected=-3):
+        desc = (c.c_uint32 * 11)(op, w, h, si, so, bpp, angle, *pad)
+        rc = edma(ctx, src, dst, c.byref(desc), None)
+        assert rc == expected, (list(desc), rc)
+
+    check(0, 64, 64, 63, 0, 1)
+    check(0, 64, 64, 0, 128, 1)
+    check(0, 64, 64, 128, 0, 1)
+    check(0, 1 << 31, 1 << 31, 0, 0, 8)
+    check(1, 64, 64, 0, 0, 1, pad=(1, 0, 0, 0))
+    check(1, 10, 4, 21, 0, 2)
+    check(1, 10, 4, 0, 0, 2, pad=(0, 0, 0xffffffff, 5))
+    check(2, 64, 32, 64, 31, 1, 90)
+    check(2, 64, 32, 0, 0, 4, 270)
+    check(2, 64, 32, 0, 0, 1, 45, expected=-1)
+    check(3, 64, 64, 0, 0, 10)
+    check(3, 64, 32, 79, 0, 10)
+    check(3, 64, 32, 0, 255, 12)
+    check(3, 64, 31, 0, 0, 12, expected=-1)
+
+    def invalid(tensor, expected, op='RELU', output=1):
+        graph = dict(operator_codes=[dict(custom_code=op)], subgraphs=[dict(
+            tensors=[tensor, tensor], inputs=[0], outputs=[output],
+            operators=[dict(opcode_index=0, inputs=[0], outputs=[1])])])
+        data = json.dumps(graph).encode()
+        assert not open_graph(ctx, data, len(data), 0)
+        assert last_error(ctx) == expected
+
+    u8 = dict(type='uint8', shape=[1, 16, 16, 4], scale=.125, zero_point=128)
+    invalid(u8, -1, output=2)
+    invalid(dict(u8, shape=[1.5]), -1)
+    invalid(dict(u8, shape=[0]), -3)
+    invalid(dict(u8, shape=[65536, 65536]), -3)
+    invalid(dict(u8, scale=0), -1)
+    invalid(dict(u8, zero_point=256), -1)
+    invalid(u8, -1, op='LOGISTIC')
+    print('PASS: backend validation')
 
 
 def exercise(path, daemon, pool):
@@ -61,6 +106,8 @@ def exercise(path, daemon, pool):
     src, dst = (c.c_int(os.memfd_create(name)) for name in ('src', 'dst'))
     for fd in (src, dst):
         os.ftruncate(fd.value, 4096)
+
+    check_backend_validation(a, src.value, dst.value)
 
     def enqueue(session):
         job = u64()

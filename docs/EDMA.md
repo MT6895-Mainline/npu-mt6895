@@ -1,58 +1,25 @@
-# Hardware EDMA (`libapusys_edma.so`)
+# Hardware EDMA on MT6895
 
-Dedicated APU DMA engine interface for 2D memory copy, padding, tile rotation, and Bayer-to-RGGB layout conversion.
-
-## Status
-
-**Symbol-verified scaffold (ABI guard active).** `backend_edma.c` lazily opens `libapusys_edma.so` and resolves the exported symbols:
-
-- `_ZN10EdmaEngineC1EPKc` / `_ZN10EdmaEngineD1Ev`
-- `_ZN10EdmaEngine7initCmdEv` / `_ZN10EdmaEngine6runCmdEP7edmaCmd`
-- `_Z11fillDescPadP13edmaUnifyInfoPvS1_`
-- `_Z19fillDescBayerToRGGBP13edmaUnifyInfoPvS1_`
-- `_Z22edma_gen_tile_rotationhhjjjjPj`
-
-Because `libapusys_edma.so` exposes only C++ classes (`EdmaEngine` / `edmaUnifyInfo`) without a stable C ABI, `npu_edma_run()` safely returns `NPU_ERR_BACKEND` until the exact struct layouts are verified against the stock binary.
-
-## API
+`npud` uses the MediaTek descriptor generators in `libapusys_edma.so` and submits EDMA jobs through `libapu_mdw.so`. The public call is synchronous.
 
 ```c
 int npu_edma_run(npu_ctx *ctx, int src_fd, int dst_fd,
                  const struct npu_edma_desc *desc, uint64_t *out_exec_us);
 ```
 
-### Operations (`enum npu_edma_op`)
+Use separate source and destination DMA-BUFs. Set `width` and `height` to the input dimensions in pixels. Both strides are **bytes per row**. A zero stride selects the minimum pitch for that plane. Initialize all unused fields to zero.
 
-| Value | Name | Purpose |
-| ---: | --- | --- |
-| `0` | `NPU_EDMA_COPY` | 2D / strided copy |
-| `1` | `NPU_EDMA_PAD` | Hardware border padding |
-| `2` | `NPU_EDMA_ROTATE` | Tile rotation (`0` / `90` / `180` / `270`) |
-| `3` | `NPU_EDMA_BAYER_TO_RGGB` | Bayer-to-RGGB unpacking |
+| Operation | Input and output |
+| --- | --- |
+| `NPU_EDMA_COPY` | Copy exactly `width × bpp` bytes per row, leaving destination pitch gaps untouched. `bpp` defaults to 1. |
+| `NPU_EDMA_PAD` | Zero-fill borders in `pad[4]` order top, bottom, left, right. Strides must be multiples of the element size (1, 2 or 4 bytes). |
+| `NPU_EDMA_ROTATE` | Clockwise degrees 0, 90, 180 or 270. Use 1, 2 or 4 bytes per pixel. At 90 and 270 degrees the output width is the input height. Zero degrees uses COPY. |
+| `NPU_EDMA_BAYER_TO_RGGB` | Set `bpp` to 10 (default) or 12 **bits** per input sample. Use even dimensions and whole-byte rows. Each input row is a contiguous little-endian bitstream. Each 2×2 cell produces four 16-bit samples in row-major order. |
 
-### Descriptor (`struct npu_edma_desc`)
+For Bayer conversion the minimum source pitch is `width × bits / 8` and the minimum destination pitch is `width / 2 × 8`. The destination has `height / 2` rows. The descriptor generator counts horizontal pixel pairs internally. Pass the full image width to the public API.
 
-```c
-struct npu_edma_desc {
-    uint32_t op;         /* enum npu_edma_op */
-    uint32_t width;      /* non-zero required */
-    uint32_t height;     /* non-zero required */
-    uint32_t src_stride; /* bytes */
-    uint32_t dst_stride; /* bytes */
-    uint32_t bpp;        /* bytes per pixel */
-    uint32_t rotation;   /* 0, 90, 180, 270 */
-    uint32_t pad[4];     /* top, bottom, left, right */
-};
-```
+The daemon checks each plane through its last active byte before importing either FD. PAD and Bayer operations accept active row lengths up to 65535 bytes. Invalid dimensions, unsupported formats and insufficient capacity return an error. A failed hardware submission can leave partial output, so only use the destination after `NPU_OK`.
 
-## Validation Rules
+## Device verification
 
-- `src_fd` and `dst_fd` must be valid DMA-BUF fds.
-- `desc.op <= NPU_EDMA_BAYER_TO_RGGB`, `width > 0`, and `height > 0`.
-- Protocol message: `NPU_MSG_EDMA_RUN` (passes `src_fd`, `dst_fd`, and a `memfd` carrying `struct npu_edma_desc`).
-
-## Remaining Work
-
-1. Verify exact sizes and field offsets of `EdmaEngine`, `edmaCmd`, and `edmaUnifyInfo` in `libapusys_edma.so`.
-2. Wire `COPY`, `PAD`, `ROTATE`, and `BAYER_TO_RGGB` execution paths and remove the `NPU_ERR_BACKEND` guard.
-3. Add an on-device correctness benchmark comparing EDMA rotation against CPU/Vulkan for camera preview.
+Run `test-npu /run/npu-mt6895/npu.sock --backends` on a K50 with the matching daemon. [The tests](../tests/test_backends.c) compare active pixels against CPU references and check the pitch gaps and the guard area after the final row. Cases include unequal strides, descriptor batches, rectangular rotations, asymmetric padding, RAW10 and RAW12.

@@ -9,6 +9,8 @@
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -52,7 +54,7 @@ enum neuron_op_code {
 	NEURON_OP_RELU6             = 21,
 	NEURON_OP_SOFTMAX           = 25,
 	NEURON_OP_TANH              = 28,
-	NEURON_OP_SUB               = 41,
+	NEURON_OP_SUB               = 36,
 };
 
 struct neuron_operand_type {
@@ -92,8 +94,7 @@ struct neuron_adapter_api {
 struct graph_ctx {
 	void    *model;
 	void    *comp;
-	uint32_t num_inputs;
-	uint32_t num_outputs;
+	char    *cache_key;
 };
 
 static struct neuron_adapter_api g_na;
@@ -102,9 +103,9 @@ static int ensure_neuron_adapter_loaded(void)
 {
 	if (g_na.so)
 		return NPU_OK;
-	void *so = dlopen("libneuron_adapter_mgvi.so", RTLD_NOW | RTLD_LOCAL);
+	void *so = dlopen(g_cfg.graph_lib, RTLD_NOW | RTLD_LOCAL);
 	if (!so) {
-		fprintf(stderr, "npud: dlopen libneuron_adapter_mgvi.so failed: %s\n", dlerror());
+		fprintf(stderr, "npud: dlopen %s failed: %s\n", g_cfg.graph_lib, dlerror());
 		return NPU_ERR_BACKEND;
 	}
 	g_na.model_create            = must_sym(so, "NeuronModel_create");
@@ -137,7 +138,7 @@ static int ensure_neuron_adapter_loaded(void)
 		return NPU_ERR_BACKEND;
 	}
 	g_na.so = so;
-	fprintf(stderr, "npud: loaded libneuron_adapter_mgvi.so for graph backend\n");
+	fprintf(stderr, "npud: loaded %s for graph backend\n", g_cfg.graph_lib);
 	return NPU_OK;
 }
 
@@ -197,7 +198,7 @@ static int j_number(struct jcur *c, double *out)
 		return -1;
 	char *endp = NULL;
 	double v = strtod(c->p, &endp);
-	if (endp == c->p || endp > c->end)
+	if (endp == c->p || endp > c->end || !isfinite(v))
 		return -1;
 	c->p = endp;
 	if (out)
@@ -256,7 +257,7 @@ static int j_uint_array(struct jcur *c, uint32_t *out, uint32_t cap, uint32_t *c
 	if (c->p < c->end && *c->p == ']') { c->p++; return 0; }
 	for (;;) {
 		double v = 0;
-		if (j_number(c, &v) != 0 || v < 0)
+		if (j_number(c, &v) != 0 || v < 0 || v > UINT32_MAX || (uint32_t)v != v)
 			return -1;
 		if (*count >= cap)
 			return -1;
@@ -345,11 +346,12 @@ static int parse_opcode_obj(struct jcur *c, struct g_opcode *op)
 		if (!strcmp(key, "builtin_code")) {
 			j_ws(c);
 			if (c->p < c->end && *c->p == '"') {
-				if (j_string(c, NULL, 0) != 0) return -1;
-				op->builtin_code = 32;
+				char name[64];
+				if (j_string(c, name, sizeof(name)) != 0) return -1;
+				op->builtin_code = parse_op_code(name);
 			} else {
 				double v = 0;
-				if (j_number(c, &v) != 0) return -1;
+				if (j_number(c, &v) || v < 0 || v > INT32_MAX || (int)v != v) return -1;
 				op->builtin_code = (int)v;
 			}
 		} else if (!strcmp(key, "custom_code")) {
@@ -383,11 +385,11 @@ static int parse_tensor_obj(struct jcur *c, struct g_tensor *t)
 			t->type = parse_tensor_type(tname);
 		} else if (!strcmp(key, "scale")) {
 			double v = 0;
-			if (j_number(c, &v) != 0) return -1;
+			if (j_number(c, &v) || v < 0 || v > FLT_MAX) return -1;
 			t->scale = (float)v;
 		} else if (!strcmp(key, "zero_point")) {
 			double v = 0;
-			if (j_number(c, &v) != 0) return -1;
+			if (j_number(c, &v) || v < INT32_MIN || v > INT32_MAX || (int32_t)v != v) return -1;
 			t->zero_point = (int32_t)v;
 		} else {
 			if (j_skip(c, 0) != 0) return -1;
@@ -409,7 +411,7 @@ static int parse_op_obj(struct jcur *c, struct g_op *op)
 		if (j_string(c, key, sizeof(key)) != 0 || j_char(c, ':') != 0) return -1;
 		if (!strcmp(key, "opcode_index")) {
 			double v = 0;
-			if (j_number(c, &v) != 0 || v < 0) return -1;
+			if (j_number(c, &v) != 0 || v < 0 || v > UINT32_MAX || (uint32_t)v != v) return -1;
 			op->opcode_index = (uint32_t)v;
 		} else if (!strcmp(key, "inputs")) {
 			if (j_uint_array(c, op->ins, MAX_OP_IO, &op->num_in) != 0) return -1;
@@ -496,19 +498,8 @@ static int parse_graph_json(const char *json, size_t len, struct g_spec *g)
 			j_ws(&cur);
 			if (cur.p < cur.end && *cur.p == ']') { cur.p++; }
 			else {
-				uint32_t sg_idx = 0;
-				for (;;) {
-					if (sg_idx == 0) {
-						if (parse_subgraph(&cur, g) != 0) return -1;
-					} else {
-						if (j_skip(&cur, 0) != 0) return -1;
-					}
-					sg_idx++;
-					j_ws(&cur);
-					if (cur.p < cur.end && *cur.p == ',') { cur.p++; continue; }
-					if (j_char(&cur, ']') != 0) return -1;
-					break;
-				}
+				if (parse_subgraph(&cur, g) != 0 || j_char(&cur, ']') != 0)
+					return -1;
 			}
 		} else {
 			if (j_skip(&cur, 0) != 0) return -1;
@@ -518,7 +509,9 @@ static int parse_graph_json(const char *json, size_t len, struct g_spec *g)
 		if (j_char(&cur, '}') != 0) return -1;
 		break;
 	}
-	if (!g->num_opcodes || !g->num_tensors || !g->num_ops || !g->num_in || !g->num_out)
+	j_ws(&cur);
+	if (cur.p != cur.end || !g->num_opcodes || !g->num_tensors || !g->num_ops ||
+	    !g->num_in || !g->num_out)
 		return -1;
 	return 0;
 }
@@ -545,6 +538,36 @@ static int add_scalar_f32(void *model, int32_t *next_idx, float val)
 	return idx;
 }
 
+/* Lower FP32 SUB to a broadcast multiply by -1 followed by ADD on MT6895. */
+static int add_broadcast_float(void *model, int32_t *next_idx, float value)
+{
+	const uint32_t one = 1;
+	struct neuron_operand_type t = {
+		.type = NEURON_TENSOR_FLOAT32, .dimension_count = 1, .dimensions = &one,
+	};
+	int32_t idx = (*next_idx)++;
+	if (g_na.model_add_operand(model, &t) != 0 ||
+	    g_na.model_set_operand_value(model, idx, &value, sizeof(value)) != 0)
+		return -1;
+	return idx;
+}
+
+static int add_negated(void *model, int32_t *next_idx, const struct g_tensor *t, uint32_t input)
+{
+	int neg = add_broadcast_float(model, next_idx, -1.0f);
+	int act = add_scalar_i32(model, next_idx, 0);
+	struct neuron_operand_type tmp = {
+		.type = t->type, .dimension_count = t->rank, .dimensions = t->dims,
+	};
+	if (neg < 0 || act < 0 || g_na.model_add_operand(model, &tmp) != 0)
+		return -1;
+	uint32_t result = (uint32_t)(*next_idx)++;
+	uint32_t args[] = { input, (uint32_t)neg, (uint32_t)act };
+	if (g_na.model_add_op(model, NEURON_OP_MUL, 3, args, 1, &result) != 0)
+		return -1;
+	return (int)result;
+}
+
 static struct graph_ctx *compile_graph(const struct g_spec *g)
 {
 	void *model = NULL, *comp = NULL;
@@ -554,8 +577,6 @@ static struct graph_ctx *compile_graph(const struct g_spec *g)
 	int32_t next_idx = 0;
 	for (uint32_t i = 0; i < g->num_tensors; i++) {
 		const struct g_tensor *t = &g->tensors[i];
-		if (t->type < 0 || t->rank == 0)
-			goto fail;
 		struct neuron_operand_type nt = {
 			.type            = t->type,
 			.dimension_count = t->rank,
@@ -570,25 +591,17 @@ static struct graph_ctx *compile_graph(const struct g_spec *g)
 
 	for (uint32_t i = 0; i < g->num_ops; i++) {
 		const struct g_op *op = &g->ops[i];
-		if (op->opcode_index >= g->num_opcodes)
-			goto fail;
 		const struct g_opcode *oc = &g->opcodes[op->opcode_index];
 		int ntype = oc->custom_code[0] ? parse_op_code(oc->custom_code) : oc->builtin_code;
-		if (ntype < 0) {
-			fprintf(stderr, "npud: graph unsupported op '%s' (%d)\n",
-				oc->custom_code, oc->builtin_code);
-			goto fail;
-		}
 		uint32_t ins[MAX_OP_IO + 2];
 		uint32_t nin = op->num_in;
-		for (uint32_t k = 0; k < nin; k++) {
-			if (op->ins[k] >= g->num_tensors)
-				goto fail;
-			ins[k] = op->ins[k];
-		}
-		for (uint32_t k = 0; k < op->num_out; k++) {
-			if (op->outs[k] >= g->num_tensors)
-				goto fail;
+		memcpy(ins, op->ins, nin * sizeof(ins[0]));
+		if (ntype == NEURON_OP_SUB && nin == 2 &&
+		    g->tensors[ins[1]].type == NEURON_TENSOR_FLOAT32) {
+			int neg = add_negated(model, &next_idx, &g->tensors[ins[1]], ins[1]);
+			if (neg < 0) goto fail;
+			ins[1] = (uint32_t)neg;
+			ntype = NEURON_OP_ADD;
 		}
 		/* Append implicit scalar args expected by standard Neuron ops. */
 		if ((ntype == NEURON_OP_ADD || ntype == NEURON_OP_MUL || ntype == NEURON_OP_SUB) &&
@@ -627,14 +640,164 @@ static struct graph_ctx *compile_graph(const struct g_spec *g)
 		goto fail;
 	ctx->model = model;
 	ctx->comp = comp;
-	ctx->num_inputs = g->num_in;
-	ctx->num_outputs = g->num_out;
 	return ctx;
 
 fail:
 	if (comp) g_na.comp_free(comp);
 	if (model) g_na.model_free(model);
 	return NULL;
+}
+
+static int tensor_desc(const struct g_tensor *t, struct npu_tensor_desc *desc)
+{
+	uint32_t dtype, elem;
+	int32_t max_zero = 0;
+	bool quantized = false;
+	switch (t->type) {
+	case NEURON_TENSOR_FLOAT32: dtype = NPU_DTYPE_FP32; elem = 4; break;
+	case NEURON_TENSOR_FLOAT16: dtype = NPU_DTYPE_FP16; elem = 2; break;
+	case NEURON_TENSOR_INT32:   dtype = NPU_DTYPE_INT32; elem = 4; break;
+	case NEURON_TENSOR_BOOL8:   dtype = NPU_DTYPE_BOOL8; elem = 1; break;
+	case NEURON_TENSOR_QUANT8_ASYMM:
+		dtype = NPU_DTYPE_UINT8; elem = 1; quantized = true; max_zero = UINT8_MAX;
+		break;
+	case NEURON_TENSOR_QUANT8_SYMM_SIGNED:
+		dtype = NPU_DTYPE_INT8; elem = 1; quantized = true;
+		break;
+	case NEURON_TENSOR_QUANT16_SYMM:
+		dtype = NPU_DTYPE_INT16; elem = 2; quantized = true;
+		break;
+	case NEURON_TENSOR_QUANT16_ASYMM:
+		dtype = NPU_DTYPE_UINT16; elem = 2; quantized = true; max_zero = UINT16_MAX;
+		break;
+	default:
+		return NPU_ERR_PROTO;
+	}
+	if (!t->rank || t->rank > NPU_MAX_DIMS || (quantized && !(t->scale > 0)) ||
+	    t->zero_point < 0 || t->zero_point > max_zero)
+		return NPU_ERR_PROTO;
+	uint64_t bytes = elem;
+	for (uint32_t i = 0; i < t->rank; i++) {
+		if (!t->dims[i] || t->dims[i] > NPU_MAX_TENSOR_BYTES / bytes)
+			return NPU_ERR_SIZE;
+		bytes *= t->dims[i];
+	}
+	*desc = (struct npu_tensor_desc) {
+		.bytes = bytes, .dtype = dtype, .rank = t->rank,
+		.scale = t->scale, .zero_point = t->zero_point,
+	};
+	memcpy(desc->dims, t->dims, t->rank * sizeof(t->dims[0]));
+	return NPU_OK;
+}
+
+static int graph_info(const struct g_spec *spec, struct npu_resp_info *info)
+{
+	struct npu_tensor_desc descs[MAX_GRAPH_TENSORS];
+	for (uint32_t i = 0; i < spec->num_tensors; i++) {
+		int rc = tensor_desc(&spec->tensors[i], &descs[i]);
+		if (rc != NPU_OK)
+			return rc;
+	}
+	for (uint32_t i = 0; i < spec->num_ops; i++) {
+		const struct g_op *op = &spec->ops[i];
+		if (op->opcode_index >= spec->num_opcodes || !op->num_in || !op->num_out)
+			return NPU_ERR_PROTO;
+		for (uint32_t k = 0; k < op->num_in; k++)
+			if (op->ins[k] >= spec->num_tensors)
+				return NPU_ERR_PROTO;
+		for (uint32_t k = 0; k < op->num_out; k++)
+			if (op->outs[k] >= spec->num_tensors)
+				return NPU_ERR_PROTO;
+		const struct g_opcode *oc = &spec->opcodes[op->opcode_index];
+		int code = oc->custom_code[0] ? parse_op_code(oc->custom_code) : oc->builtin_code;
+		if (code < 0)
+			return NPU_ERR_PROTO;
+		if (code == NEURON_OP_LOGISTIC || code == NEURON_OP_RELU || code == NEURON_OP_RELU6) {
+			if (op->num_in != 1 || op->num_out != 1)
+				return NPU_ERR_PROTO;
+			const struct npu_tensor_desc *in = &descs[op->ins[0]];
+			const struct npu_tensor_desc *out = &descs[op->outs[0]];
+			if (in->rank != out->rank || memcmp(in->dims, out->dims, sizeof(in->dims)))
+				return NPU_ERR_PROTO;
+			if (in->dtype != NPU_DTYPE_UINT8 || out->dtype != NPU_DTYPE_UINT8) {
+				fprintf(stderr, "npud: MT6895 graph activation %d requires UINT8\n", code);
+				return NPU_ERR_BACKEND;
+			}
+			if (code == NEURON_OP_LOGISTIC && (out->scale != 1.0f / 256 || out->zero_point))
+				return NPU_ERR_PROTO;
+		}
+	}
+	for (uint32_t i = 0; i < spec->num_in; i++) {
+		if (spec->ins[i] >= spec->num_tensors)
+			return NPU_ERR_PROTO;
+		info->inputs[i] = descs[spec->ins[i]];
+	}
+	for (uint32_t i = 0; i < spec->num_out; i++) {
+		if (spec->outs[i] >= spec->num_tensors)
+			return NPU_ERR_PROTO;
+		info->outputs[i] = descs[spec->outs[i]];
+	}
+	info->num_inputs = spec->num_in;
+	info->num_outputs = spec->num_out;
+	info->dmabuf_direct = 1;
+	return NPU_OK;
+}
+
+/* Graph opens are serialized by g_graph_mu. Publish only fully compiled
+ * instances, and use the same job/session references as file-backed models. */
+static int acquire_graph(struct session_entry *s, char **json, size_t len, bool cache,
+			 const struct g_spec *spec, const struct npu_resp_info *info)
+{
+	size_t slot = MAX_MODEL_INSTANCES;
+	pthread_mutex_lock(&g_models_mu);
+	for (size_t i = 0; i < MAX_MODEL_INSTANCES; i++) {
+		struct model_entry *m = &g_models[i];
+		if (m->loading)
+			continue;
+		if (!m->rt) {
+			if (slot == MAX_MODEL_INSTANCES)
+				slot = i;
+			continue;
+		}
+		if (!cache || !m->is_graph || m->content_bytes != len)
+			continue;
+		struct graph_ctx *ctx = m->rt;
+		if (ctx->cache_key && !memcmp(ctx->cache_key, *json, len)) {
+			m->active_sessions++;
+			s->model_idx = i;
+			pthread_mutex_unlock(&g_models_mu);
+			return NPU_OK;
+		}
+	}
+	if (slot == MAX_MODEL_INSTANCES) {
+		pthread_mutex_unlock(&g_models_mu);
+		return NPU_ERR_LIMIT;
+	}
+	struct model_entry *m = &g_models[slot];
+	m->loading = true;
+	pthread_mutex_unlock(&g_models_mu);
+
+	struct graph_ctx *ctx = compile_graph(spec);
+	pthread_mutex_lock(&g_models_mu);
+	m->loading = false;
+	if (ctx) {
+		if (cache) {
+			ctx->cache_key = *json;
+			*json = NULL;
+		}
+		m->is_graph = true;
+		m->is_tflite = false;
+		m->content_bytes = len;
+		m->num_inputs = info->num_inputs;
+		m->num_outputs = info->num_outputs;
+		memcpy(m->inputs, info->inputs, sizeof(m->inputs));
+		memcpy(m->outputs, info->outputs, sizeof(m->outputs));
+		m->active_sessions = 1;
+		m->rt = ctx;
+		s->model_idx = slot;
+	}
+	pthread_mutex_unlock(&g_models_mu);
+	return ctx ? NPU_OK : NPU_ERR_BACKEND;
 }
 
 void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
@@ -644,67 +807,52 @@ void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
 	struct session_entry *s = NULL;
 	char *json = NULL;
 	struct g_spec *spec = NULL;
+	int rc = NPU_ERR_PROTO;
 
-	if (nfds != 1 || req->alloc_bytes == 0 || req->alloc_bytes > MAX_GRAPH_JSON_BYTES) {
-		init_resp(&resp, NPU_ERR_PROTO);
+	if (nfds != 1 || req->flags > 1 || !req->alloc_bytes ||
+	    req->alloc_bytes > MAX_GRAPH_JSON_BYTES)
 		goto done;
-	}
-	int rc = ensure_neuron_adapter_loaded();
-	if (rc != NPU_OK) {
-		init_resp(&resp, rc);
-		goto done;
-	}
-	s = alloc_session_slot(cidx);
-	if (!s) {
-		init_resp(&resp, NPU_ERR_LIMIT);
-		goto done;
-	}
 	size_t len = (size_t)req->alloc_bytes;
 	json = malloc(len + 1);
 	spec = calloc(1, sizeof(*spec));
 	if (!json || !spec) {
-		init_resp(&resp, NPU_ERR_NOMEM);
+		rc = NPU_ERR_NOMEM;
 		goto done;
 	}
-	if (lseek(fds[0], 0, SEEK_SET) < 0) {
-		init_resp(&resp, NPU_ERR_IO);
-		goto done;
-	}
-	size_t off = 0;
-	while (off < len) {
-		ssize_t n = read(fds[0], json + off, len - off);
+	for (size_t off = 0; off < len;) {
+		ssize_t n = pread(fds[0], json + off, len - off, (off_t)off);
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0) {
-			init_resp(&resp, NPU_ERR_IO);
+			rc = NPU_ERR_IO;
 			goto done;
 		}
 		off += (size_t)n;
 	}
 	json[len] = '\0';
-
-	if (parse_graph_json(json, len, spec) != 0) {
-		fprintf(stderr, "npud: invalid graph JSON\n");
-		init_resp(&resp, NPU_ERR_PROTO);
+	if (parse_graph_json(json, len, spec) != 0)
 		goto done;
-	}
-	struct graph_ctx *gctx = compile_graph(spec);
-	if (!gctx) {
-		init_resp(&resp, NPU_ERR_BACKEND);
-		goto done;
-	}
-
-	s->is_graph = true;
-	s->graph_handle = gctx;
 	init_resp(&resp, NPU_OK);
-	resp.payload.info.session_id = s->id;
-	resp.payload.info.num_inputs = gctx->num_inputs;
-	resp.payload.info.num_outputs = gctx->num_outputs;
-	resp.payload.info.dmabuf_direct = 1;
-
+	rc = graph_info(spec, &resp.payload.info);
+	if (rc != NPU_OK)
+		goto done;
+	rc = ensure_neuron_adapter_loaded();
+	if (rc != NPU_OK)
+		goto done;
+	s = alloc_session_slot(cidx);
+	if (!s) {
+		rc = NPU_ERR_LIMIT;
+		goto done;
+	}
+	rc = acquire_graph(s, &json, len, req->flags != 0, spec, &resp.payload.info);
+	if (rc == NPU_OK)
+		resp.payload.info.session_id = s->id;
 done:
-	if (s && resp.status != NPU_OK)
-		free_session_slot(s);
+	if (rc != NPU_OK) {
+		if (s)
+			free_session_slot(s);
+		init_resp(&resp, rc);
+	}
 	free(spec);
 	free(json);
 	for (size_t i = 0; i < nfds; i++)
@@ -712,101 +860,50 @@ done:
 	send_resp(cfd, &resp, NULL, 0);
 }
 
-void graph_handle_run(int cidx, int cfd, const struct npu_req *req,
-		      int *fds, size_t nfds)
+int graph_run_model(struct model_entry *m, const int *fds, size_t nfds)
 {
-	struct npu_resp resp;
-	struct session_entry *s = find_session(cidx, req->session_id);
-	struct graph_ctx *gctx = (s && s->is_graph) ? s->graph_handle : NULL;
+	struct graph_ctx *ctx = m->rt;
 	void *exec = NULL;
 	void *mems[NPU_MAX_IO * 2] = {0};
-	uint32_t nmems = 0;
-
-	if (!gctx) {
-		init_resp(&resp, NPU_ERR_INVALID_SESSION);
+	int status = NPU_ERR_BACKEND;
+	if (g_na.exec_create(ctx->comp, &exec) != 0 || !exec)
 		goto done;
+	for (size_t i = 0; i < nfds; i++) {
+		bool input = i < m->num_inputs;
+		int32_t idx = (int32_t)(input ? i : i - m->num_inputs);
+		size_t bytes = (input ? m->inputs : m->outputs)[idx].bytes;
+		/* The DMA heap rounds allocations to pages. Bind only the tensor. */
+		if (g_na.mem_create_from_fd(bytes, PROT_READ | PROT_WRITE, fds[i], 0,
+					     &mems[i]) != 0 || !mems[i])
+			goto done;
+		int rc = input ? g_na.exec_set_in_mem(exec, idx, NULL, mems[i], 0, bytes)
+			       : g_na.exec_set_out_mem(exec, idx, NULL, mems[i], 0, bytes);
+		if (rc != 0)
+			goto done;
 	}
-	uint32_t nin = req->num_inputs;
-	uint32_t nout = req->num_outputs;
-	if (nin != gctx->num_inputs || nout != gctx->num_outputs ||
-	    nfds != (size_t)(nin + nout)) {
-		init_resp(&resp, NPU_ERR_FDS);
-		goto done;
-	}
-	if (g_na.exec_create(gctx->comp, &exec) != 0 || !exec) {
-		init_resp(&resp, NPU_ERR_BACKEND);
-		goto done;
-	}
-
-	for (uint32_t i = 0; i < nin; i++) {
-		off_t sz = lseek(fds[i], 0, SEEK_END);
-		if (sz <= 0 || (uint64_t)sz > NPU_MAX_TENSOR_BYTES) {
-			init_resp(&resp, NPU_ERR_SIZE);
-			goto done;
-		}
-		void *mem = NULL;
-		if (g_na.mem_create_from_fd((size_t)sz, PROT_READ | PROT_WRITE, fds[i], 0, &mem) != 0 ||
-		    !mem) {
-			init_resp(&resp, NPU_ERR_BACKEND);
-			goto done;
-		}
-		mems[nmems++] = mem;
-		if (g_na.exec_set_in_mem(exec, (int32_t)i, NULL, mem, 0, (size_t)sz) != 0) {
-			init_resp(&resp, NPU_ERR_BACKEND);
-			goto done;
-		}
-	}
-	for (uint32_t i = 0; i < nout; i++) {
-		off_t sz = lseek(fds[nin + i], 0, SEEK_END);
-		if (sz <= 0 || (uint64_t)sz > NPU_MAX_TENSOR_BYTES) {
-			init_resp(&resp, NPU_ERR_SIZE);
-			goto done;
-		}
-		void *mem = NULL;
-		if (g_na.mem_create_from_fd((size_t)sz, PROT_READ | PROT_WRITE, fds[nin + i], 0, &mem) != 0 ||
-		    !mem) {
-			init_resp(&resp, NPU_ERR_BACKEND);
-			goto done;
-		}
-		mems[nmems++] = mem;
-		if (g_na.exec_set_out_mem(exec, (int32_t)i, NULL, mem, 0, (size_t)sz) != 0) {
-			init_resp(&resp, NPU_ERR_BACKEND);
-			goto done;
-		}
-	}
-
-	uint64_t t0 = now_us();
 	int rc = g_na.exec_compute(exec);
-	uint64_t elapsed = now_us() - t0;
-	if (rc != 0) {
+	if (rc == 0)
+		status = NPU_OK;
+	else
 		fprintf(stderr, "npud: NeuronExecution_compute failed (%d)\n", rc);
-		init_resp(&resp, NPU_ERR_BACKEND);
-	} else {
-		init_resp(&resp, NPU_OK);
-		resp.exec_us = elapsed;
-	}
-
 done:
-	if (exec && g_na.exec_free)
+	if (exec)
 		g_na.exec_free(exec);
-	for (uint32_t i = 0; i < nmems; i++)
-		g_na.mem_free(mems[i]);
 	for (size_t i = 0; i < nfds; i++)
-		close(fds[i]);
-	send_resp(cfd, &resp, NULL, 0);
+		if (mems[i])
+			g_na.mem_free(mems[i]);
+	return status;
 }
 
-void graph_release_session(struct session_entry *s)
+void graph_release_model(struct model_entry *m)
 {
-	struct graph_ctx *gctx = s->graph_handle;
-	if (!gctx)
-		return;
-	if (gctx->comp && g_na.comp_free)
-		g_na.comp_free(gctx->comp);
-	if (gctx->model && g_na.model_free)
-		g_na.model_free(gctx->model);
-	free(gctx);
-	s->graph_handle = NULL;
+	struct graph_ctx *ctx = m->rt;
+	g_na.comp_free(ctx->comp);
+	g_na.model_free(ctx->model);
+	free(ctx->cache_key);
+	free(ctx);
+	m->rt = NULL;
+	m->is_graph = false;
 }
 
 void graph_release_all(void)

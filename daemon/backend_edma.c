@@ -116,7 +116,8 @@ typedef void     *(*fn_cmd_create_subcmd)(void *, uint32_t);
 typedef int       (*fn_subcmd_add_cmdbuf)(void *, void *, uint32_t);
 typedef int       (*fn_subcmd_set_param)(void *, uint32_t, unsigned long);
 
-typedef int      (*fn_fill2)(edma_unify_info_t *, void *);
+typedef void     (*fn_rotate_tile)(uint8_t, uint8_t, uint32_t, uint32_t, uint32_t,
+				   uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *);
 typedef int      (*fn_fill3)(edma_unify_info_t *, void *, void *);
 typedef uint32_t (*fn_qdsize_h)(uint8_t, edma_unify_info_t *);
 typedef uint32_t (*fn_qdnum_h)(uint8_t, edma_unify_info_t *);
@@ -150,15 +151,12 @@ struct edma_api {
 	fn_subcmd_add_cmdbuf    add_cmdbuf;
 	fn_subcmd_set_param     sub_set_param;
 
-	fn_fill2    fill_v20;
-	fn_fill3    fill_v0;
+	fn_rotate_tile rotate_tile;
 	fn_fill3    fill_data;
 	fn_fill3    fill_pad;
 	fn_fill3    fill_bayer;
 	fn_qdsize_h qdsize;
 	fn_qdnum_h  qdnum;
-	fn_qdsize_h qdsize_v20;
-	fn_qdnum_h  qdnum_v20;
 	fn_qdsize   qpad_size;
 	fn_qdnum    qpad_num;
 	fn_qdsize   qbayer_size;
@@ -207,15 +205,12 @@ static int ensure_edma_loaded(void)
 	g_edma.add_cmdbuf     = must_sym(mdw, "apusysSubCmd_addCmdBuf");
 	g_edma.sub_set_param  = must_sym(mdw, "apusysSubCmd_setParam");
 
-	g_edma.fill_v20    = must_sym(edma, "_Z11fillDescV20P13edmaUnifyInfoPv");
-	g_edma.fill_v0     = must_sym(edma, "_Z10fillDescV0P13edmaUnifyInfoPvS1_");
+	g_edma.rotate_tile = must_sym(edma, "_Z17gen_tile_rotationhhjjjjjjjjPj");
 	g_edma.fill_data   = must_sym(edma, "_Z12fillDescDataP13edmaUnifyInfoPvS1_");
 	g_edma.fill_pad    = must_sym(edma, "_Z11fillDescPadP13edmaUnifyInfoPvS1_");
 	g_edma.fill_bayer  = must_sym(edma, "_Z19fillDescBayerToRGGBP13edmaUnifyInfoPvS1_");
 	g_edma.qdsize      = must_sym(edma, "_Z15edma_queryDSizehP13edmaUnifyInfo");
 	g_edma.qdnum       = must_sym(edma, "_Z14edma_queryDNumhP13edmaUnifyInfo");
-	g_edma.qdsize_v20  = must_sym(edma, "_Z18edmav20_queryDSizehP13edmaUnifyInfo");
-	g_edma.qdnum_v20   = must_sym(edma, "_Z17edmav20_queryDNumhP13edmaUnifyInfo");
 	g_edma.qpad_size   = must_sym(edma, "_Z18edma_queryPadDSizeP13edmaUnifyInfo");
 	g_edma.qpad_num    = must_sym(edma, "_Z17edma_queryPadDNumP13edmaUnifyInfo");
 	g_edma.qbayer_size = must_sym(edma, "_Z26edma_queryBayerToRGGBDSizeP13edmaUnifyInfo");
@@ -226,10 +221,10 @@ static int ensure_edma_loaded(void)
 	    !g_edma.mem_get_info || !g_edma.cmdbuf_alloc || !g_edma.cmdbuf_free ||
 	    !g_edma.cmd_set_param || !g_edma.cmd_build || !g_edma.cmd_run ||
 	    !g_edma.cmd_wait || !g_edma.create_subcmd || !g_edma.add_cmdbuf ||
-	    !g_edma.sub_set_param || !g_edma.fill_v20 || !g_edma.fill_v0 ||
+	    !g_edma.sub_set_param || !g_edma.rotate_tile ||
 	    !g_edma.fill_pad || !g_edma.fill_bayer || !g_edma.qdsize ||
 	    !g_edma.fill_data ||
-	    !g_edma.qdnum || !g_edma.qdsize_v20 || !g_edma.qdnum_v20 ||
+	    !g_edma.qdnum ||
 	    !g_edma.qpad_size || !g_edma.qpad_num || !g_edma.qbayer_size) {
 		edma_release_all();
 		return NPU_ERR_BACKEND;
@@ -268,7 +263,10 @@ static int edma_submit_2buf(void *hdr, void *desc_mem, void *desc_cb,
 	void *cmd = g_edma.create_cmd(g_edma.session);
 	if (!cmd)
 		return -1;
-	(void)g_edma.cmd_set_param(cmd, 0, 0);
+	if (g_edma.cmd_set_param(cmd, 0, 0) != 0) {
+		g_edma.delete_cmd(g_edma.session, cmd);
+		return -1;
+	}
 	void *sub = g_edma.create_subcmd(cmd, 4); /* device type 4 = EDMA */
 	if (!sub) {
 		g_edma.delete_cmd(g_edma.session, cmd);
@@ -284,6 +282,159 @@ static int edma_submit_2buf(void *hdr, void *desc_mem, void *desc_cb,
 			rc, dnum, dsize, desc_iova);
 	g_edma.delete_cmd(g_edma.session, cmd);
 	return rc;
+}
+
+/* Strides are bytes. Only the last active byte of the last row has to fit. */
+static bool plane_fits(uint64_t row, uint64_t rows, uint32_t *stride, uint64_t capacity)
+{
+	if (!row || !rows || row > capacity)
+		return false;
+	if (!*stride)
+		*stride = (uint32_t)row;
+	return *stride >= row && rows - 1 <= (capacity - row) / *stride;
+}
+
+/* Resolve defaults and reject unrepresentable layouts before importing either FD. */
+static int validate_layout(struct npu_edma_desc *d, uint64_t src_size, uint64_t dst_size)
+{
+	uint64_t w = d->width, h = d->height;
+	uint64_t src_row, dst_row, dst_rows = h;
+	if (!w || !h)
+		return NPU_ERR_PROTO;
+	if (d->op == NPU_EDMA_ROTATE && !d->rotation)
+		d->op = NPU_EDMA_COPY;
+	if (!d->bpp)
+		d->bpp = d->op == NPU_EDMA_BAYER_TO_RGGB ? 10 : 1;
+	switch (d->op) {
+	case NPU_EDMA_COPY:
+		src_row = dst_row = w * d->bpp;
+		break;
+	case NPU_EDMA_PAD: {
+		if (d->bpp != 1 && d->bpp != 2 && d->bpp != 4)
+			return NPU_ERR_PROTO;
+		uint64_t dst_width = w + d->pad[2] + d->pad[3];
+		dst_rows += (uint64_t)d->pad[0] + d->pad[1];
+		if (dst_width > UINT16_MAX || dst_rows > UINT16_MAX ||
+		    d->src_stride % d->bpp || d->dst_stride % d->bpp)
+			return NPU_ERR_SIZE;
+		src_row = w * d->bpp;
+		dst_row = dst_width * d->bpp;
+		break;
+	}
+	case NPU_EDMA_ROTATE:
+		if ((d->rotation != 90 && d->rotation != 180 && d->rotation != 270) ||
+		    (d->bpp != 1 && d->bpp != 2 && d->bpp != 4))
+			return NPU_ERR_PROTO;
+		if (w > UINT16_MAX || h > UINT16_MAX)
+			return NPU_ERR_SIZE;
+		src_row = w * d->bpp;
+		dst_row = (d->rotation == 180 ? w : h) * d->bpp;
+		dst_rows = d->rotation == 180 ? h : w;
+		break;
+	case NPU_EDMA_BAYER_TO_RGGB:
+		if ((d->bpp != 10 && d->bpp != 12) || (w & 1) || (h & 1))
+			return NPU_ERR_PROTO;
+		if (w > UINT16_MAX || h > UINT16_MAX)
+			return NPU_ERR_SIZE;
+		/* Width in the Bayer descriptor counts horizontal pixel pairs. */
+		if (w * d->bpp % 8)
+			return NPU_ERR_SIZE;
+		src_row = w * d->bpp / 8;
+		dst_row = (w / 2) * 8;
+		dst_rows = h / 2;
+		break;
+	default:
+		return NPU_ERR_PROTO;
+	}
+	/* PAD and Bayer encode active row sizes in 16-bit fields. COPY and
+	 * ROTATE split their work into smaller descriptors. */
+	if ((d->op == NPU_EDMA_PAD || d->op == NPU_EDMA_BAYER_TO_RGGB) &&
+	    (src_row > UINT16_MAX || dst_row > UINT16_MAX))
+		return NPU_ERR_SIZE;
+	if (!plane_fits(src_row, h, &d->src_stride, src_size) ||
+	    !plane_fits(dst_row, dst_rows, &d->dst_stride, dst_size))
+		return NPU_ERR_SIZE;
+	return NPU_OK;
+}
+
+/* A DATA descriptor copies one contiguous span. Keep a bounded list and
+ * split large spans to avoid fillDescData's restrictions above 64 KiB. */
+enum { COPY_CHUNK = 32768, COPY_BATCH = 128, DATA_DESC_BYTES = 64 };
+
+static int copy_rows(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
+		     void *hdr, void *desc_buf, void *desc_cb)
+{
+	uint32_t bytes = d->width * d->bpp, rows = d->height;
+	if (d->src_stride == bytes && d->dst_stride == bytes) {
+		bytes *= rows;
+		rows = 1;
+	}
+	edma_unify_info_t info = { .info_type = 4 };
+	edma_general_shape_t *g = (edma_general_shape_t *)info.payload;
+	uint32_t count = 0;
+	for (uint32_t y = 0; y < rows; y++) {
+		for (uint32_t x = 0; x < bytes;) {
+			uint32_t len = bytes - x;
+			if (len > COPY_CHUNK)
+				len = COPY_CHUNK;
+			g->in_buf_addr = src + y * d->src_stride + x;
+			g->out_buf_addr = dst + y * d->dst_stride + x;
+			g->size_y = len;
+			uint8_t *desc = (uint8_t *)desc_buf + count * DATA_DESC_BYTES;
+			if (g_edma.fill_data(&info, desc, desc_buf) != 0)
+				return -1;
+			count++;
+			x += len;
+			if (count == COPY_BATCH || (x == bytes && y + 1 == rows)) {
+				if (edma_submit_2buf(hdr, desc_buf, desc_cb, count,
+						     count * DATA_DESC_BYTES) != 0)
+					return -1;
+				count = 0;
+			}
+		}
+	}
+	return 0;
+}
+
+/* The vendor fillDescV0 wrapper assumes a square, tightly packed image
+ * and chooses 4-byte pixels for every format except one 16-bit format.
+ * Supply the geometry and byte pitches directly to its tile generator.
+ * Each tile uses a 256-byte transform followed by a 64-byte store. */
+enum { ROT_TILE = 64, ROT_BYTES = 320, ROT_BATCH = 32 };
+
+static int rotate_tiles(const struct npu_edma_desc *d, uint32_t src, uint32_t dst,
+			void *hdr, void *desc_buf, void *desc_cb)
+{
+	uint32_t count = 0;
+	for (uint32_t y = 0; y < d->height; y += ROT_TILE) {
+		uint32_t h = d->height - y;
+		if (h > ROT_TILE)
+			h = ROT_TILE;
+		for (uint32_t x = 0; x < d->width; x += ROT_TILE) {
+			uint32_t w = d->width - x;
+			if (w > ROT_TILE)
+				w = ROT_TILE;
+			uint32_t dx, dy;
+			switch (d->rotation) {
+			case 90:  dx = d->height - y - h; dy = x; break;
+			case 180: dx = d->width - x - w; dy = d->height - y - h; break;
+			case 270: dx = y; dy = d->width - x - w; break;
+			default: return -1;
+			}
+			uint32_t from = src + y * d->src_stride + x * d->bpp;
+			uint32_t to = dst + dy * d->dst_stride + dx * d->bpp;
+			void *tile = (uint8_t *)desc_buf + count * ROT_BYTES;
+			g_edma.rotate_tile(d->rotation / 90, 0, 0, from, to, d->src_stride,
+					   d->dst_stride, d->bpp, w, h, tile);
+			count++;
+			if (count == ROT_BATCH || (x + w == d->width && y + h == d->height)) {
+				if (edma_submit_2buf(hdr, desc_buf, desc_cb, 2 * count, count * ROT_BYTES))
+					return -1;
+				count = 0;
+			}
+		}
+	}
+	return 0;
 }
 
 void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
@@ -302,22 +453,20 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
 		init_resp(&resp, NPU_ERR_IO);
 		goto done;
 	}
-	if (d.op > NPU_EDMA_BAYER_TO_RGGB || !d.width || !d.height) {
-		init_resp(&resp, NPU_ERR_PROTO);
-		goto done;
-	}
-	int rc = ensure_edma_loaded();
-	if (rc != NPU_OK) {
-		init_resp(&resp, rc);
-		goto done;
-	}
-
 	off_t src_sz = lseek(fds[0], 0, SEEK_END);
 	off_t dst_sz = lseek(fds[1], 0, SEEK_END);
 	if (src_sz <= 0 || dst_sz <= 0 ||
 	    (uint64_t)src_sz > NPU_MAX_TENSOR_BYTES ||
 	    (uint64_t)dst_sz > NPU_MAX_TENSOR_BYTES) {
 		init_resp(&resp, NPU_ERR_SIZE);
+		goto done;
+	}
+
+	int rc = validate_layout(&d, (uint64_t)src_sz, (uint64_t)dst_sz);
+	if (rc == NPU_OK)
+		rc = ensure_edma_loaded();
+	if (rc != NPU_OK) {
+		init_resp(&resp, rc);
 		goto done;
 	}
 
@@ -332,46 +481,41 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
 	uint32_t src_iova = (uint32_t)(g_edma.mem_get_info(g_edma.session, src_host, 1) & 0xffffffffu);
 	uint32_t dst_iova = (uint32_t)(g_edma.mem_get_info(g_edma.session, dst_host, 1) & 0xffffffffu);
 
+	if ((uint64_t)src_iova + src_sz > (1ULL << 32) ||
+	    (uint64_t)dst_iova + dst_sz > (1ULL << 32)) {
+		init_resp(&resp, NPU_ERR_SIZE);
+		goto done;
+	}
+
 	edma_unify_info_t t;
 	memset(&t, 0, sizeof(t));
 	uint32_t dnum = 0, dsize = 0;
 
 	switch (d.op) {
-	case NPU_EDMA_COPY: {
-		t.info_type = 4; /* DATA: 1D copy */
-		edma_general_shape_t *g = (edma_general_shape_t *)t.payload;
-		uint32_t elem = d.bpp ? d.bpp : 1;
-		uint64_t copy_sz = (uint64_t)d.width * d.height * elem;
-		if (copy_sz == 0 || copy_sz > (uint64_t)src_sz || copy_sz > (uint64_t)dst_sz) {
-			init_resp(&resp, NPU_ERR_SIZE);
+	case NPU_EDMA_COPY:
+		t.info_type = 4;
+		if (g_edma.qdsize(4, &t) != DATA_DESC_BYTES || g_edma.qdnum(4, &t) != 1) {
+			init_resp(&resp, NPU_ERR_BACKEND);
 			goto done;
 		}
-		g->in_buf_addr  = src_iova;
-		g->out_buf_addr = dst_iova;
-		g->size_y       = (uint32_t)copy_sz;
-		dsize = g_edma.qdsize(4, &t);
-		dnum  = g_edma.qdnum(4, &t);
+		dsize = DATA_DESC_BYTES * COPY_BATCH;
+		dnum = 1;
 		break;
-	}
 	case NPU_EDMA_PAD: {
 		t.info_type = 16;
 		edma_pad_shape_t *p = (edma_pad_shape_t *)t.payload;
-		uint32_t elem = d.bpp ? d.bpp : 1;
-		uint32_t in_sx  = d.src_stride ? d.src_stride / elem : d.width;
-		uint32_t out_w  = d.width + d.pad[2] + d.pad[3];
-		uint32_t out_sx = d.dst_stride ? d.dst_stride / elem : out_w;
 		p->padding_mode       = 0;
 		p->in_format          = 0;
-		p->element_size       = (uint8_t)elem;
+		p->element_size       = (uint8_t)d.bpp;
 		p->input_width        = d.width;
 		p->input_height       = d.height;
 		p->pad_x0             = d.pad[2]; /* left */
 		p->pad_x1             = d.pad[3]; /* right */
 		p->pad_y0             = d.pad[0]; /* top */
 		p->pad_y1             = d.pad[1]; /* bottom */
-		p->in_stride_x        = in_sx;
+		p->in_stride_x        = d.src_stride / d.bpp;
 		p->in_stride_y_scale  = 1;
-		p->out_stride_x       = out_sx;
+		p->out_stride_x       = d.dst_stride / d.bpp;
 		p->out_stride_y_scale = 1;
 		p->padding_constant   = 0;
 		p->src_addr           = src_iova;
@@ -380,39 +524,24 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
 		dsize = g_edma.qpad_size(&t);
 		break;
 	}
-	case NPU_EDMA_ROTATE: {
-		uint32_t out_fmt;
-		if (d.rotation == 90) out_fmt = 0x5au;
-		else if (d.rotation == 180) out_fmt = 0x5bu;
-		else if (d.rotation == 270) out_fmt = 0x5cu;
-		else { init_resp(&resp, NPU_ERR_PROTO); goto done; }
-
-		t.info_type = 2;
-		edma_general_shape_t *g = (edma_general_shape_t *)t.payload;
-		g->in_format    = (d.bpp == 2) ? 0x1du : 0x0au;
-		g->out_format   = out_fmt;
-		g->in_buf_addr  = src_iova;
-		g->out_buf_addr = dst_iova;
-		g->size_x       = d.width;
-		g->size_y       = d.height;
-		dnum  = g_edma.qdnum(2, &t);
-		dsize = g_edma.qdsize(2, &t);
+	case NPU_EDMA_ROTATE:
+		dsize = ROT_BYTES * ROT_BATCH;
+		dnum = 2;
 		break;
-	}
 	case NPU_EDMA_BAYER_TO_RGGB: {
 		t.info_type = 17;
 		edma_bayer_shape_t *b = (edma_bayer_shape_t *)t.payload;
-		uint8_t in_bits = (d.bpp == 12) ? 12 : 10;
+		uint8_t in_bits = (uint8_t)d.bpp;
 		b->bayer_order    = 0;
 		b->in_bits        = in_bits;
 		b->out_bits       = 16;
-		b->input_width    = d.width;
+		b->input_width    = d.width / 2;
 		b->input_height   = d.height;
-		b->input_stride_x = d.src_stride ? d.src_stride : (((uint32_t)in_bits * d.width) >> 2);
+		b->input_stride_x = d.src_stride;
 		b->input_stride_y = d.height;
 		b->output_width   = d.width / 2;
 		b->output_height  = d.height / 2;
-		b->output_pitch_x = d.dst_stride ? d.dst_stride : (b->output_width << 3);
+		b->output_pitch_x = d.dst_stride;
 		b->output_pitch_y = b->output_height;
 		b->input_addr     = src_iova;
 		b->output_addr    = dst_iova;
@@ -425,7 +554,7 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
 		goto done;
 	}
 
-	if (!dnum || !dsize) {
+	if (!dnum || !dsize || dsize > NPU_MAX_TENSOR_BYTES || dnum > dsize / DATA_DESC_BYTES) {
 		init_resp(&resp, NPU_ERR_PROTO);
 		goto done;
 	}
@@ -438,16 +567,20 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
 		goto done;
 	}
 
+	if (d.op == NPU_EDMA_COPY || d.op == NPU_EDMA_ROTATE) {
+		uint64_t start = now_us();
+		if (d.op == NPU_EDMA_COPY)
+			rc = copy_rows(&d, src_iova, dst_iova, hdr, desc_buf, desc_cb);
+		else
+			rc = rotate_tiles(&d, src_iova, dst_iova, hdr, desc_buf, desc_cb);
+		init_resp(&resp, rc ? NPU_ERR_BACKEND : NPU_OK);
+		resp.exec_us = now_us() - start;
+		goto done;
+	}
 	int frc = -1;
 	switch (d.op) {
-	case NPU_EDMA_COPY:
-		frc = (g_edma.fill_data(&t, desc_buf, desc_buf) == 0) ? 0 : -1;
-		break;
 	case NPU_EDMA_PAD:
 		frc = (g_edma.fill_pad(&t, desc_buf, desc_buf) == 0) ? 0 : -1;
-		break;
-	case NPU_EDMA_ROTATE:
-		frc = (g_edma.fill_v0(&t, desc_buf, desc_buf) == 0) ? 0 : -1;
 		break;
 	case NPU_EDMA_BAYER_TO_RGGB:
 		frc = (g_edma.fill_bayer(&t, desc_buf, desc_buf) == 0) ? 0 : -1;

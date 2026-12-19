@@ -20,6 +20,7 @@ struct model_entry {
 	char     id[NPU_MAX_NAME];
 	char     path[256];
 	bool     is_tflite;
+	bool     is_graph;
 	bool     loading; /* protected by g_models_mu until the instance is published */
 	bool     is_ephemeral; /* created from npu_open_fd; unlink path on release */
 	bool     has_opts;
@@ -39,15 +40,12 @@ struct model_entry {
 struct session_entry {
 	bool     in_use;
 	bool     is_cl;
-	bool     is_graph;
 	int      client_idx;
 	uint64_t id;
 	size_t   model_idx;
 	/* MVPU OpenCL resources (is_cl == true) */
 	void    *cl_prog;
 	void    *cl_kern;
-	/* Dynamic graph resources (is_graph == true) */
-	void    *graph_handle;
 };
 
 struct npud_config {
@@ -119,12 +117,11 @@ void mvpu_handle_cl_batch_run(int cidx, int cfd, const struct npu_req *req,
 void mvpu_release_session(struct session_entry *s);
 void mvpu_release_all(void);
 
-/* Backend: Dynamic JSON Graph (libneuron_graph_delegate.mtk.so) */
+/* Backend: Dynamic JSON Graph (Neuron C API) */
 void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
 		       int *fds, size_t nfds);
-void graph_handle_run(int cidx, int cfd, const struct npu_req *req,
-		      int *fds, size_t nfds);
-void graph_release_session(struct session_entry *s);
+int graph_run_model(struct model_entry *m, const int *fds, size_t nfds);
+void graph_release_model(struct model_entry *m);
 void graph_release_all(void);
 
 /* Backend: Hardware EDMA (libapusys_edma.so) */

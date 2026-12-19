@@ -59,6 +59,8 @@ enum npu_dtype {
 	NPU_DTYPE_INT32   = 4,
 	NPU_DTYPE_FP16    = 5,
 	NPU_DTYPE_FP32    = 6,
+	NPU_DTYPE_UINT16  = 7,
+	NPU_DTYPE_BOOL8   = 8,
 };
 
 enum npu_layout {
@@ -141,9 +143,9 @@ struct npu_edma_desc {
 	uint32_t op;         /* enum npu_edma_op */
 	uint32_t width;
 	uint32_t height;
-	uint32_t src_stride;
-	uint32_t dst_stride;
-	uint32_t bpp;        /* bytes per pixel */
+	uint32_t src_stride; /* byte pitch, 0 selects the minimum */
+	uint32_t dst_stride; /* byte pitch, 0 selects the minimum */
+	uint32_t bpp;        /* bytes per pixel, or 10/12 input bits for Bayer */
 	uint32_t rotation;   /* 0, 90, 180, 270 */
 	uint32_t pad[4];     /* top, bottom, left, right */
 };

@@ -6,8 +6,8 @@
  *   - backend_neuron.c  (.dla via libneuron_runtime.5.so)
  *   - backend_tflite.c  (.tflite via libtflite_mtk.so)
  *   - backend_mvpu.c    (MVPU OpenCL 1.2 + Batch via libmvpu_runtime.so)
- *   - backend_graph.c   (JSON dynamic graph via libneuron_graph_delegate.mtk.so)
- *   - backend_edma.c    (hardware EDMA scaffold via libapusys_edma.so)
+ *   - backend_graph.c   (JSON dynamic graph via libneuron_adapter_mgvi.so)
+ *   - backend_edma.c    (hardware EDMA via libapusys_edma.so)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -33,7 +33,7 @@ struct npud_config g_cfg = {
 	.runtime_lib = "libneuron_runtime.5.so",
 	.tflite_lib  = "libtflite_mtk.so",
 	.mvpu_lib    = "libmvpu_runtime.so",
-	.graph_lib   = "libneuron_graph_delegate.mtk.so",
+	.graph_lib   = "libneuron_adapter_mgvi.so",
 	.edma_lib    = "libapusys_edma.so",
 	.enable_mvpu = true,
 	.force_copy  = false,
@@ -112,7 +112,7 @@ static int acquire_model(struct session_entry *s, const char *path, bool is_tfli
 				slot = i;
 			continue;
 		}
-		if (m->is_tflite != is_tflite || m->content_bytes != bytes ||
+		if (m->is_graph || m->is_tflite != is_tflite || m->content_bytes != bytes ||
 		    m->content_hash != hash || m->has_opts != (opts != NULL) ||
 		    m->opts_hash != oh || (opts && memcmp(&m->opts, opts, sizeof(*opts))))
 			continue;
@@ -135,6 +135,7 @@ static int acquire_model(struct session_entry *s, const char *path, bool is_tfli
 	snprintf(m->id, sizeof(m->id), "fd-%zu", slot);
 	snprintf(m->path, sizeof(m->path), "%s", path);
 	m->is_tflite = is_tflite;
+	m->is_graph = false;
 	m->is_ephemeral = true;
 	m->content_hash = hash;
 	m->content_bytes = bytes;
@@ -249,8 +250,15 @@ static int run_job_fn(void *arg, int *status_out, uint64_t *exec_us_out)
 
 	uint64_t t0 = now_us();
 	pthread_mutex_lock(&m->mu);
-	int rc = m->is_tflite ? tflite_run_model(m, j->fds, j->nfds, mapped, map_len, &status)
-			      : neuron_run_model(m, j->fds, j->nfds, mapped, map_len, &status);
+	int rc;
+	if (m->is_graph) {
+		status = graph_run_model(m, j->fds, j->nfds);
+		rc = status;
+	} else if (m->is_tflite) {
+		rc = tflite_run_model(m, j->fds, j->nfds, mapped, map_len, &status);
+	} else {
+		rc = neuron_run_model(m, j->fds, j->nfds, mapped, map_len, &status);
+	}
 	pthread_mutex_unlock(&m->mu);
 	uint64_t elapsed = now_us() - t0;
 	unmap_dmabuf_tensors(j->nfds, mapped, map_len);
@@ -302,11 +310,15 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 {
 	struct npu_resp resp;
 	struct session_entry *s = find_session(cidx, req->session_id);
-	if (!s || s->is_cl || s->is_graph) {
+	if (!s || s->is_cl) {
 		init_resp(&resp, NPU_ERR_INVALID_SESSION);
 		goto fail;
 	}
 	struct model_entry *m = &g_models[s->model_idx];
+	if (req->type == NPU_MSG_GRAPH_RUN && !m->is_graph) {
+		init_resp(&resp, NPU_ERR_INVALID_SESSION);
+		goto fail;
+	}
 	if (req->num_inputs != m->num_inputs || req->num_outputs != m->num_outputs ||
 	    nfds != (size_t)(m->num_inputs + m->num_outputs)) {
 		init_resp(&resp, NPU_ERR_FDS);
@@ -345,7 +357,7 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 		send_resp(cfd, &resp, NULL, 0);
 		return;
 	}
-	if (req->type == NPU_MSG_RUN) {
+	if (req->type != NPU_MSG_SUBMIT) {
 		reply_wait(cidx, cfd, s->id, job_id, -1);
 		return;
 	}
@@ -406,12 +418,6 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		pthread_mutex_unlock(&g_graph_mu);
 		return;
 	}
-	if (req->type == NPU_MSG_GRAPH_RUN) {
-		pthread_mutex_lock(&g_graph_mu);
-		graph_handle_run(cidx, cfd, req, fds, nfds);
-		pthread_mutex_unlock(&g_graph_mu);
-		return;
-	}
 	if (req->type == NPU_MSG_EDMA_RUN) {
 		static pthread_mutex_t edma_mu = PTHREAD_MUTEX_INITIALIZER;
 		pthread_mutex_lock(&edma_mu);
@@ -423,7 +429,8 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		handle_open_fd(cidx, cfd, req, fds, nfds);
 		return;
 	}
-	if (req->type == NPU_MSG_SUBMIT || req->type == NPU_MSG_RUN) {
+	if (req->type == NPU_MSG_SUBMIT || req->type == NPU_MSG_RUN ||
+	    req->type == NPU_MSG_GRAPH_RUN) {
 		handle_submit(cidx, cfd, req, fds, nfds);
 		return;
 	}
@@ -445,7 +452,7 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 				c->backends |= NPU_BACKEND_TFLITE;
 			if (g_cfg.enable_mvpu && probe_lib_exists(g_cfg.mvpu_lib))
 				c->backends |= NPU_BACKEND_MVPU_CL;
-			if (probe_lib_exists("libneuron_adapter_mgvi.so"))
+			if (probe_lib_exists(g_cfg.graph_lib))
 				c->backends |= NPU_BACKEND_GRAPH;
 			if (probe_lib_exists(g_cfg.edma_lib) && probe_lib_exists("libapu_mdw.so"))
 				c->backends |= NPU_BACKEND_EDMA;
@@ -474,7 +481,7 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		break;
 	case NPU_MSG_INFO: {
 		struct session_entry *s = find_session(cidx, req->session_id);
-		if (!s || s->is_cl || s->is_graph) {
+		if (!s || s->is_cl) {
 			init_resp(&resp, NPU_ERR_INVALID_SESSION);
 		} else {
 			init_resp(&resp, NPU_OK);

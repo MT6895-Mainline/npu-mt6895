@@ -197,7 +197,7 @@ void fill_info(struct npu_resp_info *out, const struct session_entry *s,
 	out->session_id = s->id;
 	out->num_inputs = m->num_inputs;
 	out->num_outputs = m->num_outputs;
-	out->dmabuf_direct = m->is_tflite ? 0u : ((g_dmabuf_mode >= 1) ? 1u : 0u);
+	out->dmabuf_direct = m->is_graph || (!m->is_tflite && g_dmabuf_mode >= 1);
 	for (uint32_t i = 0; i < m->num_inputs; i++)
 		out->inputs[i] = m->inputs[i];
 	for (uint32_t i = 0; i < m->num_outputs; i++)
@@ -258,7 +258,9 @@ void release_model_if_unused_locked(size_t midx)
 	struct model_entry *m = &g_models[midx];
 	if (!m->rt || m->active_sessions > 0 || m->active_jobs > 0)
 		return;
-	if (m->is_tflite)
+	if (m->is_graph)
+		graph_release_model(m);
+	else if (m->is_tflite)
 		tflite_release_model(m);
 	else
 		neuron_release_model(m);
@@ -282,10 +284,6 @@ void release_session(struct session_entry *s)
 		pthread_mutex_lock(&g_mvpu_mu);
 		mvpu_release_session(s);
 		pthread_mutex_unlock(&g_mvpu_mu);
-	} else if (s->is_graph) {
-		pthread_mutex_lock(&g_graph_mu);
-		graph_release_session(s);
-		pthread_mutex_unlock(&g_graph_mu);
 	} else if (midx < MAX_MODEL_INSTANCES) {
 		npu_sched_detach_session(g_sched, s->client_idx, s->id);
 		pthread_mutex_lock(&g_models_mu);
@@ -307,16 +305,9 @@ void close_client_sessions(int cidx)
 
 void release_all_models(void)
 {
-	for (size_t i = 0; i < MAX_MODEL_INSTANCES; i++) {
-		if (!g_models[i].rt)
-			continue;
-		if (g_models[i].is_tflite)
-			tflite_release_model(&g_models[i]);
-		else
-			neuron_release_model(&g_models[i]);
-		if (g_models[i].is_ephemeral && g_models[i].path[0])
-			unlink(g_models[i].path);
-	}
+	/* All connection workers and the scheduler have already been joined. */
+	for (size_t i = 0; i < MAX_MODEL_INSTANCES; i++)
+		release_model_if_unused_locked(i);
 	mvpu_release_all();
 	graph_release_all();
 	edma_release_all();

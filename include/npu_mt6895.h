@@ -36,7 +36,8 @@ npu_session *npu_open(npu_ctx *ctx, const char *model_path,
 		      const struct npu_open_opts *opts);
 npu_session *npu_open_fd(npu_ctx *ctx, int model_fd, uint32_t format,
 			 const struct npu_open_opts *opts);
-/* Open/execute a dynamic graph session from JSON (libneuron_graph_delegate.mtk.so). */
+/* Neuron JSON graphs also support get_info, run, submit and wait.
+ * Nonzero enable_cache shares matching live graph instances. */
 npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
 				 int enable_cache);
 int          npu_graph_run(npu_session *sess, const int *in_fds, size_t num_in,

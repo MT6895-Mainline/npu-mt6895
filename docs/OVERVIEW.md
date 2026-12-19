@@ -15,8 +15,8 @@ npud (bionic, root / CAP_SYS_RAWIO, exclusive /dev/apusys, 30s idle exit)
   ├─ backend_neuron.c  (.dla via libneuron_runtime.5.so, zero-copy fd>=0)
   ├─ backend_tflite.c  (.tflite via libtflite_mtk.so + deep fusion / low latency / cache_dir)
   ├─ backend_mvpu.c    (MVPU OpenCL 1.2 + Batch via libmvpu_runtime.so)
-  ├─ backend_graph.c   (JSON dynamic graph via libneuron_graph_delegate.mtk.so)
-  └─ backend_edma.c    (EDMA scaffold via libapusys_edma.so)
+  ├─ backend_graph.c   (JSON dynamic graph via libneuron_adapter_mgvi.so)
+  └─ backend_edma.c    (hardware EDMA via libapusys_edma.so)
        │  Launched on demand by rubens-bionic-run
        ▼  Private mount namespace + read-only mount --bind
 /dev/apusys (mtk-apusys.ko) → APU firmware → MDLA×2 / MVPU×1
@@ -49,6 +49,9 @@ sudo rubens-test npu
 cat /sys/bus/platform/devices/1901[05]000.iommu/power/runtime_status
 sudo cat /sys/kernel/debug/mt6895-apu-vlm-bytes
 
+# Graph and EDMA numerical tests without a model file
+test-npu /run/npu-mt6895/npu.sock --backends
+
 # Phone end-to-end client test
 test-npu /run/npu-mt6895/npu.sock /opt/npu-models/unet_bayer_fast_npu.tflite
 ```
@@ -56,13 +59,11 @@ test-npu /run/npu-mt6895/npu.sock /opt/npu-models/unet_bayer_fast_npu.tflite
 ## Verification Baseline (Redmi K50, 2026-12-19)
 
 - Kernel `7.3.6-gd26ec71dfd56-dirty #30`, `CONFIG_MTK_APUSYS_MT6895=m`, `rubens-test npu` 8/8 passed.
-- The v2 daemon rejected a v1 request and reported `backends=0x7` for DLA, TFLite and MVPU. The TFLite delegate took all 40 nodes of `unet_bayer_fast_npu.tflite`.
+- The v2 daemon rejected a v1 request and reported `backends=0x1f` for DLA, TFLite, MVPU, Graph and EDMA. The TFLite delegate took all 40 nodes of `unet_bayer_fast_npu.tflite`.
 - During a 3.07 s TFLite open, a second connection completed 187 capability queries with a median latency of 342 µs and a maximum of 808 µs in one run.
 - Waiting from a different session or connection left the result available to the owner. Closing a session with 64 outstanding DLA jobs let another client submit once those jobs finished, while the first connection remained open. Idle exit returned the 180 MiB VLM allocation to zero.
 - Pending bring-up items
-  - Test `backend_graph.c` with a valid `ANeuroPilotGraph` JSON payload and `cacheGraph`.
-  - Bind exact C++ struct layouts for `EdmaEngine` / `edmaUnifyInfo` in `backend_edma.c`.
-  - Full `s2idle` suspend/resume retest for MVPU and camera-preview concurrency with `libevent_pthreads` available on target.
+  - Full `s2idle` suspend/resume retest for MVPU.
 
 ## Troubleshooting
 

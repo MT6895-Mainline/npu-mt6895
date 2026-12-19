@@ -7,8 +7,8 @@ On-demand Linux daemon and C client library (`NPU_PROTO_VERSION = 2`) for the Me
 - [Overview & Hardware Notes](docs/OVERVIEW.md) — architecture, memory reclaim, testing, verification baseline, troubleshooting
 - [C API & Protocol Reference (v2)](docs/API.md) — core API, options, capability bits, and error codes
 - [MVPU OpenCL 1.2 & Batch](docs/MVPU.md) — kernel rules, limits, batching, example
-- [Hardware EDMA](docs/EDMA.md) — `struct npu_edma_desc`, ops, ABI guard status
-- [Dynamic JSON Graph](docs/GRAPH.md) — `npu_open_graph_json`, `ANeuroPilotGraph_*` mapping
+- [Hardware EDMA](docs/EDMA.md) — `struct npu_edma_desc`, layouts and stride rules
+- [Dynamic JSON Graph](docs/GRAPH.md) — `npu_open_graph_json`, UINT8 activation requirements
 
 ## Backends
 
@@ -19,8 +19,8 @@ All vendor libraries are lazy-loaded inside `npud` (Android bionic) and mounted 
 | `.dla` models | `libneuron_runtime.5.so` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (zero-copy `fd>=0`) |
 | `.tflite` models | `libtflite_mtk.so` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (deep fusion, low latency, disk cache) |
 | MVPU OpenCL 1.2 | `libmvpu_runtime.so` | `npu_cl_build` / `npu_cl_run` / `npu_cl_batch_run` | Working (native `clCreateBatchMTK` verified) |
-| JSON dynamic graph | `libneuron_graph_delegate.mtk.so` | `npu_open_graph_json` / `npu_graph_run` | Client/daemon wired; exact JsonCpp schema pending |
-| Hardware EDMA | `libapusys_edma.so` | `npu_edma_run` | Symbol-verified scaffold (ABI guard active) |
+| JSON dynamic graph | `libneuron_adapter_mgvi.so` | `npu_open_graph_json` / `npu_graph_run` | FP32 arithmetic and UINT8 activations tested |
+| Hardware EDMA | `libapusys_edma.so` | `npu_edma_run` | COPY, PAD, ROTATE and Bayer conversion tested |
 
 ## Layout
 
@@ -31,7 +31,7 @@ All vendor libraries are lazy-loaded inside `npud` (Android bionic) and mounted 
 - `daemon/apuware_stub.c`: minimal `libapuwareutils_v2.mtk.so` shim for `.tflite` outside Android
 - `tests/test_unit.c`: scheduler and ABI tests
 - `tests/test_rpc.py` and `tests/mock_neuron.c` exercise the host daemon and client over a real socket with a controlled Neuron test double (Linux, Python 3.8+)
-- `tests/test_npu.c`: on-device end-to-end test
+- `tests/test_npu.c` and `tests/test_backends.c` cover device inference, EDMA and Graph. Use `test-npu /run/npu-mt6895/npu.sock --backends` for EDMA and Graph only.
 
 ## Build & Test
 

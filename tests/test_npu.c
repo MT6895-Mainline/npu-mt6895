@@ -13,6 +13,8 @@
 
 #include "npu_mt6895.h"
 
+int test_backends(npu_ctx *ctx);
+
 static void dmabuf_sync(int fd, uint64_t flags)
 {
 	struct dma_buf_sync s = { .flags = flags };
@@ -44,7 +46,14 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 	if (pi == MAP_FAILED || po == MAP_FAILED)
 		return -1;
 	dmabuf_sync(in_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-	memset(pi, fill_byte, in_sz);
+	/* Repeating 0x33 gives an FP32 value near zero. Use a ramp that
+	 * survives the vendor's FP16 relaxation on floating-point models. */
+	if (fill_byte && info->inputs[0].dtype == NPU_DTYPE_FP32) {
+		for (size_t i = 0; i < in_sz / sizeof(float); i++)
+			((float *)pi)[i] = (float)(i % 256) / 256.0f;
+	} else {
+		memset(pi, fill_byte, in_sz);
+	}
 	dmabuf_sync(in_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
 	/* Poison output buffer to prove server clears/overwrites it completely. */
@@ -76,12 +85,21 @@ int main(int argc, char **argv)
 		fprintf(stderr, "FAIL: connect %s: %m\n", sock);
 		return 1;
 	}
-	if (npu_open(c1, "../../etc/passwd", NULL) != NULL) {
-		fprintf(stderr, "FAIL: untrusted model id accepted\n");
+	if (argc == 3 && !strcmp(model_path, "--backends")) {
+		fails = test_backends(c1);
+		npu_disconnect(c1);
+		return fails ? 1 : 0;
+	}
+	int empty = memfd_create("empty-model", MFD_CLOEXEC);
+	if (empty < 0 || npu_open_fd(c1, empty, NPU_FORMAT_AUTO, NULL) != NULL ||
+	    npu_last_error(c1) != NPU_ERR_SIZE) {
+		fprintf(stderr, "FAIL: expected NPU_ERR_SIZE for empty model\n");
 		fails++;
 	} else {
-		printf("PASS: unknown/unsafe model id rejected\n");
+		printf("PASS: empty model rejected\n");
 	}
+	if (empty >= 0)
+		close(empty);
 
 	npu_session *s1 = npu_open(c1, model_path, NULL);
 	if (!s1) {
@@ -126,7 +144,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "FAIL: client2 run\n");
 			fails++;
 		} else {
-			printf("PASS: c1_zero=%#018" PRIx64 " (%" PRIu64 " us) c2_zero=%#018" PRIx64 " (%" PRIu64 " us) c2_0x33=%#018" PRIx64 " (%" PRIu64 " us)\n",
+			printf("c1_zero=%#018" PRIx64 " (%" PRIu64 " us) c2_zero=%#018" PRIx64 " (%" PRIu64 " us) c2_pattern=%#018" PRIx64 " (%" PRIu64 " us)\n",
 			       h0_a, t0, h0_b, t1, h1, t2);
 			if (h0_a != h0_b) {
 				fprintf(stderr, "FAIL: zero outputs differ between clients!\n");
@@ -226,6 +244,7 @@ int main(int argc, char **argv)
 		npu_close(cl);
 	}
 
+	fails += test_backends(c1);
 	npu_disconnect(c1);
 	printf("TEST %s (fails=%d)\n", fails ? "FAIL" : "PASS", fails);
 	return fails ? 1 : 0;

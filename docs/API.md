@@ -14,7 +14,7 @@ const char *npu_strerror(int err);
 
 Use a separate `npu_ctx` for each concurrent request stream. Calls sharing one context must be serialized, including calls on different sessions. The daemon serves up to 32 connections independently. A blocking call on one connection leaves the listener and other connections free to handle requests.
 
-`npu_get_caps` reports protocol version 2 and the available DLA, TFLite and MVPU backends based on the device and mounted libraries. Graph and EDMA are experimental and have no advertised capability bits. The limits are 16 inputs, 16 outputs, 64 model instances and 64 sessions. A v1 peer receives `NPU_ERR_PROTO`. Rebuild applications with the matching v2 headers and client library when upgrading the daemon.
+`npu_get_caps` reports protocol version 2 and the available DLA, TFLite, MVPU, Graph and EDMA backends based on the device and mounted libraries. The Graph bit indicates the presence of the Neuron adapter. Each operator still has type constraints. [RELU, RELU6 and LOGISTIC require UINT8 on MT6895](GRAPH.md#activation-types-on-redmi-k50). The limits are 16 inputs, 16 outputs, 64 model instances and 64 sessions. A v1 peer receives `NPU_ERR_PROTO`. Rebuild applications with the matching v2 headers and client library when upgrading the daemon.
 
 ## Sessions & Model Loading
 
@@ -24,7 +24,7 @@ npu_session *npu_open(npu_ctx *ctx, const char *model_path,
 npu_session *npu_open_fd(npu_ctx *ctx, int model_fd, uint32_t format,
                          const struct npu_open_opts *opts);  /* AUTO/DLA/TFLITE */
 npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
-                                 int enable_cache);          /* ANeuroPilotGraph */
+                                 int enable_cache);          /* Neuron C API */
 int          npu_get_info(const npu_session *sess, struct npu_model_info *info);
 void         npu_close(npu_session *sess);
 ```
@@ -69,8 +69,8 @@ int npu_wait(npu_session *sess, uint64_t job_id, int timeout_ms,
 Each specialized interface has its own document:
 
 - [MVPU OpenCL 1.2 & Batch](MVPU.md) — `npu_cl_build` / `npu_cl_run` / `npu_cl_batch_run`, limits, examples
-- [Hardware EDMA](EDMA.md) — `npu_edma_run`, `struct npu_edma_desc`, ops, ABI guard status
-- [Dynamic JSON Graph](GRAPH.md) — `npu_open_graph_json`, `ANeuroPilotGraph_*` mapping, limits
+- [Hardware EDMA](EDMA.md) — `npu_edma_run`, `struct npu_edma_desc`, layouts and stride rules
+- [Dynamic JSON Graph](GRAPH.md) — `npu_open_graph_json`, UINT8 activation requirements, limits
 
 ## Error Codes (`enum npu_status`)
 
