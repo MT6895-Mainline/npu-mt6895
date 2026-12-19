@@ -445,6 +445,10 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 				c->backends |= NPU_BACKEND_TFLITE;
 			if (g_cfg.enable_mvpu && probe_lib_exists(g_cfg.mvpu_lib))
 				c->backends |= NPU_BACKEND_MVPU_CL;
+			if (probe_lib_exists("libneuron_adapter_mgvi.so"))
+				c->backends |= NPU_BACKEND_GRAPH;
+			if (probe_lib_exists(g_cfg.edma_lib) && probe_lib_exists("libapu_mdw.so"))
+				c->backends |= NPU_BACKEND_EDMA;
 		}
 		c->flags = NPU_CAP_ASYNC_SCHED | NPU_CAP_OPEN_FD | NPU_CAP_MULTI_OPTS_CACHE;
 		if (!g_cfg.force_copy && g_dmabuf_mode != 0)
