@@ -1,0 +1,150 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef NPU_MT6895_PROTO_H
+#define NPU_MT6895_PROTO_H
+
+#include <string.h>
+#include "npu_types.h"
+
+#define NPU_PROTO_MAGIC      0x524e5055u /* "RNPU" */
+#define NPU_PROTO_VERSION    3u
+
+enum npu_msg_type {
+	NPU_MSG_INFO         = 1,
+	NPU_MSG_ALLOC        = 2,
+	NPU_MSG_RUN          = 3,
+	NPU_MSG_CLOSE        = 4,
+	NPU_MSG_CL_BUILD     = 5, /* Compiles OpenCL C source fd into MVPU kernel session */
+	NPU_MSG_CL_RUN       = 6, /* Launches MVPU OpenCL kernel session with DMA-BUF args */
+	NPU_MSG_CAPS         = 7, /* Returns struct npu_caps */
+	NPU_MSG_OPEN_FD      = 8, /* One model fd and optional inline options */
+	NPU_MSG_SUBMIT       = 9, /* Async enqueue of inference job; returns job_id */
+	NPU_MSG_WAIT         = 10,/* Waits for async job_id with optional timeout_ms */
+	NPU_MSG_GRAPH_OPEN   = 11,/* Opens ANeuroPilotGraph from JSON memfd */
+	NPU_MSG_EDMA_RUN     = 12,/* Inline descriptor and two DMA-BUF fds */
+	NPU_MSG_CL_BATCH_RUN = 13,/* Executes batched MVPU OpenCL kernel launches */
+};
+
+/* OPEN_FD carries a fixed-width payload for this protocol version.
+ * alloc_bytes is zero for backend defaults, sizeof(npu_wire_opts) otherwise. */
+struct npu_wire_opts {
+	uint32_t flags;
+	uint32_t accel_mode;
+	uint32_t priority;
+	uint32_t boost_hint;
+	uint32_t boost_duration_ms;
+	uint32_t warmup_runs;
+	uint32_t exec_timeout_ms;
+	uint32_t compile_timeout_ms;
+	uint32_t max_partitions;
+	char cache_dir[128];
+	char compile_opts[128];
+};
+
+static inline int npu_validate_opts(const struct npu_open_opts *opts)
+{
+	const uint32_t flags = NPU_OPT_DEEP_FUSION | NPU_OPT_LOW_LATENCY |
+			       NPU_OPT_DISALLOW_CPU | NPU_OPT_DISABLE_FP16;
+	if ((opts->flags & ~flags) || opts->accel_mode > NPU_ACCEL_CPU ||
+	    opts->priority > NPU_PRIO_HIGH || opts->boost_hint > 100 ||
+	    !memchr(opts->cache_dir, 0, sizeof(opts->cache_dir)) ||
+	    !memchr(opts->compile_opts, 0, sizeof(opts->compile_opts)))
+		return NPU_ERR_PROTO;
+	return NPU_OK;
+}
+
+static inline void npu_encode_opts(struct npu_wire_opts *dst,
+				   const struct npu_open_opts *src)
+{
+	*dst = (struct npu_wire_opts) {
+		.flags = src->flags,
+		.accel_mode = src->accel_mode,
+		.priority = src->priority,
+		.boost_hint = src->boost_hint,
+		.boost_duration_ms = src->boost_duration_ms,
+		.warmup_runs = src->warmup_runs,
+		.exec_timeout_ms = src->exec_timeout_ms,
+		.compile_timeout_ms = src->compile_timeout_ms,
+		.max_partitions = src->max_partitions,
+	};
+	memcpy(dst->cache_dir, src->cache_dir, sizeof(dst->cache_dir));
+	memcpy(dst->compile_opts, src->compile_opts, sizeof(dst->compile_opts));
+}
+
+static inline void npu_decode_opts(struct npu_open_opts *dst,
+				   const struct npu_wire_opts *src)
+{
+	*dst = (struct npu_open_opts) {
+		.flags = src->flags,
+		.accel_mode = src->accel_mode,
+		.priority = src->priority,
+		.boost_hint = src->boost_hint,
+		.boost_duration_ms = src->boost_duration_ms,
+		.warmup_runs = src->warmup_runs,
+		.exec_timeout_ms = src->exec_timeout_ms,
+		.compile_timeout_ms = src->compile_timeout_ms,
+		.max_partitions = src->max_partitions,
+	};
+	memcpy(dst->cache_dir, src->cache_dir, sizeof(dst->cache_dir));
+	memcpy(dst->compile_opts, src->compile_opts, sizeof(dst->compile_opts));
+}
+
+struct npu_cl_launch {
+	uint32_t gsz[3];                      /* Global work size (1D/2D/3D) */
+	uint32_t scalars[NPU_CL_MAX_SCALARS]; /* Trailing 32-bit scalar kernel args */
+	uint32_t buf_modes;                   /* 2 bits per buffer fd (NPU_CL_BUF_*) */
+	uint32_t reserved[3];
+};
+
+struct npu_req {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t type;       /* enum npu_msg_type */
+	uint32_t flags;      /* For CL_RUN: work_dim (1..3) */
+	uint64_t session_id;
+	uint64_t alloc_bytes;/* payload length, allocation size or WAIT timeout */
+	uint32_t num_inputs; /* For CL_RUN: buffer arg count */
+	uint32_t num_outputs;/* For CL_RUN: 32-bit scalar arg count */
+	union {
+		char model_id[NPU_MAX_NAME];
+		struct npu_cl_launch cl;
+		struct npu_wire_opts opts;
+		struct npu_edma_desc edma;
+		uint64_t job_id; /* WAIT: session_id identifies the submitting session. */
+	};
+};
+
+struct npu_resp_info {
+	uint64_t session_id;
+	uint32_t num_inputs;
+	uint32_t num_outputs;
+	uint32_t dmabuf_mode; /* enum npu_dmabuf_mode */
+	struct npu_tensor_desc inputs[NPU_MAX_IO];
+	struct npu_tensor_desc outputs[NPU_MAX_IO];
+};
+
+struct npu_resp {
+	uint32_t magic;
+	uint32_t version;
+	int32_t  status;     /* enum npu_status */
+	uint32_t flags;
+	union {
+		uint64_t exec_us;
+		uint64_t job_id; /* SUBMIT */
+	};
+	union {
+		struct npu_resp_info info;
+		struct npu_caps      caps;
+	} payload;
+};
+
+/* Both the bionic daemon and glibc client must agree on these layouts. */
+_Static_assert(sizeof(struct npu_req) == 336, "v3 request");
+_Static_assert(sizeof(struct npu_resp) == 2352, "v3 response");
+_Static_assert(sizeof(struct npu_caps) == 40, "v3 capabilities");
+_Static_assert(sizeof(struct npu_tensor_desc) == 72, "v3 tensor descriptor");
+_Static_assert(sizeof(struct npu_edma_desc) == 44, "v3 EDMA descriptor");
+_Static_assert(sizeof(struct npu_wire_opts) == 292, "v3 open options");
+_Static_assert(sizeof(((struct npu_open_opts *)0)->cache_dir) == 128, "v3 cache dir");
+_Static_assert(sizeof(((struct npu_open_opts *)0)->compile_opts) == 128, "v3 compile opts");
+
+#endif /* NPU_MT6895_PROTO_H */

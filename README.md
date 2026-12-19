@@ -1,11 +1,11 @@
 # npu-mt6895
 
-On-demand Linux daemon and C client library (`NPU_PROTO_VERSION = 2`) for the MediaTek MT6895 (Dimensity 8100 / NPU 580) APUSYS stack. Exposes `/dev/apusys` over a `video`-group `SOCK_SEQPACKET` socket (`/run/npu-mt6895/npu.sock`) so Debian glibc applications can run NPU workloads without `sudo`, Android `.so` files, or direct device access.
+On-demand Linux daemon and C client library for the MediaTek MT6895 (Dimensity 8100 / NPU 580) APUSYS stack. Exposes `/dev/apusys` over a `video`-group `SOCK_SEQPACKET` socket (`/run/npu-mt6895/npu.sock`) so Debian glibc applications can run NPU workloads without `sudo`, Android `.so` files, or direct device access.
 
 ## Documentation
 
 - [Overview & Hardware Notes](docs/OVERVIEW.md) — architecture, memory reclaim, testing, verification baseline, troubleshooting
-- [C API & Protocol Reference (v2)](docs/API.md) — core API, options, capability bits, and error codes
+- [C API Reference](docs/API.md) — core API, options, capability bits, and error codes
 - [MVPU OpenCL 1.2 & Batch](docs/MVPU.md) — kernel rules, limits, batching, example
 - [Hardware EDMA](docs/EDMA.md) — `struct npu_edma_desc`, layouts and stride rules
 - [Dynamic JSON Graph](docs/GRAPH.md) — `npu_open_graph_json`, UINT8 activation requirements
@@ -19,11 +19,13 @@ All vendor libraries are lazy-loaded inside `npud` (Android bionic) and mounted 
 | `.dla` models | `libneuron_runtime.5.so` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (zero-copy `fd>=0`) |
 | `.tflite` models | `libtflite_mtk.so` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (deep fusion, low latency, disk cache) |
 | MVPU OpenCL 1.2 | `libmvpu_runtime.so` | `npu_cl_build` / `npu_cl_run` / `npu_cl_batch_run` | Working (native `clCreateBatchMTK` verified) |
-| JSON dynamic graph | `libneuron_adapter_mgvi.so` | `npu_open_graph_json` / `npu_graph_run` | FP32 arithmetic and UINT8 activations tested |
+| JSON dynamic graph | `libneuron_adapter_mgvi.so` | `npu_open_graph_json` / `npu_run` / `npu_submit` | FP32 arithmetic and UINT8 activations tested |
 | Hardware EDMA | `libapusys_edma.so` | `npu_edma_run` | COPY, PAD, ROTATE and Bayer conversion tested |
 
 ## Layout
 
+- Applications include `include/npu_mt6895.h`, which imports the public types in `include/npu_types.h`.
+- The client library and daemon share the private packets in `internal/npu_proto.h`.
 - `daemon/npud.c`: CLI args, socket loop, request dispatch
 - `daemon/ipc.c`: `SOCK_SEQPACKET` + `SCM_RIGHTS`, DMA-BUF helpers and session registry
 - `daemon/scheduler.c`: shared priority queue for synchronous and asynchronous inference (`HIGH`/`MEDIUM`/`LOW`, FIFO tie-break)
@@ -38,7 +40,7 @@ All vendor libraries are lazy-loaded inside `npud` (Android bionic) and mounted 
 Requires an arm64 glibc cross compiler (`HOST_CC`) and an Android NDK (`ANDROID_NDK_HOME`, auto-detected under `~/Android/Sdk/ndk/*` and `/opt/android-ndk*`).
 
 ```sh
-# Host unit and RPC tests
+# Host C11 and C++17 header checks, unit tests and RPC tests
 make BUILD_DIR="$(mktemp -d /tmp/npu-unit.XXXXXXXX)" test
 
 # Standalone cross build

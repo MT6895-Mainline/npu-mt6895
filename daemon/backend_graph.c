@@ -739,7 +739,6 @@ static int graph_info(const struct g_spec *spec, struct npu_resp_info *info)
 	}
 	info->num_inputs = spec->num_in;
 	info->num_outputs = spec->num_out;
-	info->dmabuf_direct = 1;
 	return NPU_OK;
 }
 
@@ -809,7 +808,11 @@ void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
 	struct g_spec *spec = NULL;
 	int rc = NPU_ERR_PROTO;
 
-	if (nfds != 1 || req->flags > 1 || !req->alloc_bytes ||
+	if (nfds != 1) {
+		rc = NPU_ERR_FDS;
+		goto done;
+	}
+	if (req->flags > 1 || !req->alloc_bytes ||
 	    req->alloc_bytes > MAX_GRAPH_JSON_BYTES)
 		goto done;
 	size_t len = (size_t)req->alloc_bytes;
@@ -846,7 +849,7 @@ void graph_handle_open(int cidx, int cfd, const struct npu_req *req,
 	}
 	rc = acquire_graph(s, &json, len, req->flags != 0, spec, &resp.payload.info);
 	if (rc == NPU_OK)
-		resp.payload.info.session_id = s->id;
+		fill_info(&resp.payload.info, s, &g_models[s->model_idx]);
 done:
 	if (rc != NPU_OK) {
 		if (s)

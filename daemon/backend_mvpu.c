@@ -172,7 +172,11 @@ void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
 		init_resp(&resp, NPU_ERR_BACKEND);
 		goto reply;
 	}
-	if (nfds != 1 || !req->alloc_bytes || req->alloc_bytes > NPU_CL_MAX_SRC ||
+	if (nfds != 1) {
+		init_resp(&resp, NPU_ERR_FDS);
+		goto reply;
+	}
+	if (!req->alloc_bytes || req->alloc_bytes > NPU_CL_MAX_SRC ||
 	    !memchr(req->model_id, '\0', sizeof(req->model_id)) || !req->model_id[0]) {
 		init_resp(&resp, NPU_ERR_PROTO);
 		goto reply;
@@ -271,7 +275,11 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 	uint32_t dim = req->flags;
 	uint32_t nbuf = req->num_inputs;
 	uint32_t nsc = req->num_outputs;
-	if (dim < 1 || dim > 3 || nbuf > NPU_MAX_IO || nfds != nbuf || nsc > NPU_CL_MAX_SCALARS) {
+	if (nfds != nbuf) {
+		init_resp(&resp, NPU_ERR_FDS);
+		goto reply;
+	}
+	if (dim < 1 || dim > 3 || nbuf > NPU_MAX_IO || nsc > NPU_CL_MAX_SCALARS) {
 		init_resp(&resp, NPU_ERR_PROTO);
 		goto reply;
 	}
@@ -396,8 +404,11 @@ void mvpu_handle_cl_batch_run(int cidx, int cfd, const struct npu_req *req,
 		repeat = 1;
 	uint32_t nbuf = req->num_inputs;
 	uint32_t nsca = req->num_outputs;
-	if (dim < 1 || dim > 3 || nbuf > NPU_MAX_IO || nsca > NPU_CL_MAX_SCALARS ||
-	    nfds != (size_t)nbuf) {
+	if (nfds != nbuf) {
+		init_resp(&resp, NPU_ERR_FDS);
+		goto reply;
+	}
+	if (dim < 1 || dim > 3 || nbuf > NPU_MAX_IO || nsca > NPU_CL_MAX_SCALARS) {
 		init_resp(&resp, NPU_ERR_PROTO);
 		goto reply;
 	}

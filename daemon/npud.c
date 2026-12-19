@@ -70,26 +70,6 @@ static int load_model_slot(size_t midx, const struct npu_open_opts *opts, uint64
 	return rc;
 }
 
-static int read_opts_fd(int fd, uint64_t expected_len, struct npu_open_opts *opts)
-{
-	if (expected_len != sizeof(*opts))
-		return NPU_ERR_PROTO;
-	if (lseek(fd, 0, SEEK_SET) < 0)
-		return NPU_ERR_IO;
-	uint8_t *p = (uint8_t *)opts;
-	size_t left = sizeof(*opts);
-	while (left > 0) {
-		ssize_t n = read(fd, p, left);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			return NPU_ERR_IO;
-		p += n;
-		left -= (size_t)n;
-	}
-	return NPU_OK;
-}
-
 /* Serialize cache misses per vendor library, keeping the registry lock out
  * of compilation. Other clients may keep running already-published models. */
 static int acquire_model(struct session_entry *s, const char *path, bool is_tflite,
@@ -167,11 +147,17 @@ static void handle_open_fd(int cidx, int cfd, const struct npu_req *req,
 	int tfd = -1;
 	int rc = NPU_ERR_PROTO;
 
-	if (nfds < 1 || nfds > 2 || req->flags > NPU_FORMAT_TFLITE)
+	if (nfds != 1) {
+		rc = NPU_ERR_FDS;
 		goto done;
-	if (nfds == 2) {
-		rc = read_opts_fd(fds[1], req->alloc_bytes, &opts);
-		if (rc != NPU_OK)
+	}
+	if (req->flags > NPU_FORMAT_TFLITE)
+		goto done;
+	if (req->alloc_bytes) {
+		if (req->alloc_bytes != sizeof(req->opts))
+			goto done;
+		npu_decode_opts(&opts, &req->opts);
+		if (npu_validate_opts(&opts) != NPU_OK)
 			goto done;
 	}
 
@@ -217,7 +203,7 @@ static void handle_open_fd(int cidx, int cfd, const struct npu_req *req,
 		}
 	}
 	rc = acquire_model(s, tmpl, is_tflite, (uint64_t)st.st_size, hash,
-			   nfds == 2 ? &opts : NULL);
+			   req->alloc_bytes ? &opts : NULL);
 done:
 	if (tfd >= 0) {
 		close(tfd);
@@ -315,10 +301,6 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 		goto fail;
 	}
 	struct model_entry *m = &g_models[s->model_idx];
-	if (req->type == NPU_MSG_GRAPH_RUN && !m->is_graph) {
-		init_resp(&resp, NPU_ERR_INVALID_SESSION);
-		goto fail;
-	}
 	if (req->num_inputs != m->num_inputs || req->num_outputs != m->num_outputs ||
 	    nfds != (size_t)(m->num_inputs + m->num_outputs)) {
 		init_resp(&resp, NPU_ERR_FDS);
@@ -429,14 +411,18 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		handle_open_fd(cidx, cfd, req, fds, nfds);
 		return;
 	}
-	if (req->type == NPU_MSG_SUBMIT || req->type == NPU_MSG_RUN ||
-	    req->type == NPU_MSG_GRAPH_RUN) {
+	if (req->type == NPU_MSG_SUBMIT || req->type == NPU_MSG_RUN) {
 		handle_submit(cidx, cfd, req, fds, nfds);
 		return;
 	}
 
-	for (size_t i = 0; i < nfds; i++)
-		close(fds[i]);
+	if (nfds) {
+		for (size_t i = 0; i < nfds; i++)
+			close(fds[i]);
+		init_resp(&resp, NPU_ERR_FDS);
+		send_resp(cfd, &resp, NULL, 0);
+		return;
+	}
 
 	switch (req->type) {
 	case NPU_MSG_CAPS: {
@@ -458,7 +444,8 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 				c->backends |= NPU_BACKEND_EDMA;
 		}
 		c->flags = NPU_CAP_ASYNC_SCHED | NPU_CAP_OPEN_FD | NPU_CAP_MULTI_OPTS_CACHE;
-		if (!g_cfg.force_copy && g_dmabuf_mode != 0)
+		if ((c->backends & NPU_BACKEND_GRAPH) ||
+		    ((c->backends & NPU_BACKEND_DLA) && g_dmabuf_mode != 0))
 			c->flags |= NPU_CAP_DMABUF_DIRECT;
 		if (c->backends & NPU_BACKEND_MVPU_CL)
 			c->flags |= NPU_CAP_MVPU_BATCH;
@@ -467,6 +454,8 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		c->max_wg_size = 64;
 		c->max_io = NPU_MAX_IO;
 		c->max_models = MAX_MODEL_INSTANCES;
+		c->max_sessions = MAX_SESSIONS;
+		c->max_jobs = MAX_JOBS;
 		send_resp(cfd, &resp, NULL, 0);
 		break;
 	}
@@ -733,7 +722,7 @@ int main(int argc, char **argv)
 	for (size_t i = 0; i < MAX_MODEL_INSTANCES; i++)
 		pthread_mutex_init(&g_models[i].mu, NULL);
 
-	g_sched = npu_sched_create(64);
+	g_sched = npu_sched_create(MAX_JOBS);
 	if (!g_sched) {
 		fprintf(stderr, "npud: failed to start async scheduler\n");
 		return 1;

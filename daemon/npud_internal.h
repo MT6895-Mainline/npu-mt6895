@@ -13,7 +13,18 @@
 #define MAX_CLIENTS         32
 #define MAX_SESSIONS        64
 #define MAX_MODEL_INSTANCES 64
+#define MAX_JOBS            64
 #define MAX_OPEN_FD_BYTES   (128u * 1024u * 1024u)
+
+/* Only vendor QoS APIs use this scale. The scheduler uses NPU_PRIO_*. */
+static inline uint8_t vendor_priority(uint32_t priority)
+{
+	switch (priority) {
+	case NPU_PRIO_LOW:  return 90;
+	case NPU_PRIO_HIGH: return 110;
+	default:            return 100;
+	}
+}
 
 struct model_entry {
 	pthread_mutex_t mu;

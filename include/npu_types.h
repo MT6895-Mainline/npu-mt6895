@@ -1,41 +1,21 @@
 /* SPDX-License-Identifier: MIT */
-#ifndef NPU_MT6895_PROTO_H
-#define NPU_MT6895_PROTO_H
+#ifndef NPU_MT6895_TYPES_H
+#define NPU_MT6895_TYPES_H
 
 #include <stdint.h>
 
-#define NPU_PROTO_MAGIC      0x524e5055u /* "RNPU" */
-#define NPU_PROTO_VERSION    2u
 #define NPU_DEFAULT_SOCK     "/run/npu-mt6895/npu.sock"
 #define NPU_MAX_NAME         64u
 #define NPU_MAX_IO           16u
-#define NPU_MAX_MODELS       32u
 #define NPU_MAX_DIMS         8u
 #define NPU_MAX_TENSOR_BYTES (256u * 1024u * 1024u)
 #define NPU_CL_MAX_SRC       (64u * 1024u)
 #define NPU_CL_MAX_SCALARS   8u
 
-/* Buffer direction bits in npu_cl_launch.buf_modes (2 bits per buffer). */
+/* Buffer direction bits in buf_modes (2 bits per buffer). */
 #define NPU_CL_BUF_READ      1u
 #define NPU_CL_BUF_WRITE     2u
 #define NPU_CL_BUF_RW        3u
-
-enum npu_msg_type {
-	NPU_MSG_INFO         = 1,
-	NPU_MSG_ALLOC        = 2,
-	NPU_MSG_RUN          = 3,
-	NPU_MSG_CLOSE        = 4,
-	NPU_MSG_CL_BUILD     = 5, /* Compiles OpenCL C source fd into MVPU kernel session */
-	NPU_MSG_CL_RUN       = 6, /* Launches MVPU OpenCL kernel session with DMA-BUF args */
-	NPU_MSG_CAPS         = 7, /* Returns struct npu_caps */
-	NPU_MSG_OPEN_FD      = 8, /* Opens model from fd (and optional opts memfd) */
-	NPU_MSG_SUBMIT       = 9, /* Async enqueue of inference job; returns job_id */
-	NPU_MSG_WAIT         = 10,/* Waits for async job_id with optional timeout_ms */
-	NPU_MSG_GRAPH_OPEN   = 11,/* Opens ANeuroPilotGraph from JSON memfd */
-	NPU_MSG_GRAPH_RUN    = 12,/* Executes ANeuroPilotGraph with DMA-BUF fds */
-	NPU_MSG_EDMA_RUN     = 13,/* Executes hardware EDMA op (struct npu_edma_desc memfd) */
-	NPU_MSG_CL_BATCH_RUN = 14,/* Executes batched MVPU OpenCL kernel launches */
-};
 
 enum npu_status {
 	NPU_OK                  = 0,
@@ -110,7 +90,9 @@ struct npu_caps {
 	uint32_t mvpu_cores;
 	uint32_t max_wg_size;
 	uint32_t max_io;
-	uint32_t max_models;
+	uint32_t max_models;        /* live model instances */
+	uint32_t max_sessions;      /* open handles across all connections */
+	uint32_t max_jobs;          /* queued, running and uncollected jobs */
 };
 
 /* Flags for struct npu_open_opts.flags */
@@ -164,64 +146,21 @@ struct npu_open_opts {
 	char     compile_opts[128]; /* optional compiler option string */
 };
 
-struct npu_cl_launch {
-	uint32_t gsz[3];                      /* Global work size (1D/2D/3D) */
-	uint32_t scalars[NPU_CL_MAX_SCALARS]; /* Trailing 32-bit scalar kernel args */
-	uint32_t buf_modes;                   /* 2 bits per buffer fd (NPU_CL_BUF_*) */
-	uint32_t reserved[3];
+typedef struct npu_ctx npu_ctx;
+typedef struct npu_session npu_session;
+
+enum npu_dmabuf_mode {
+	NPU_DMABUF_UNKNOWN = 0, /* DLA has not probed DMA-BUF support yet */
+	NPU_DMABUF_DIRECT  = 1, /* runtime accepts DMA-BUF fds */
+	NPU_DMABUF_COPY    = 2, /* CPU-mapped buffers */
 };
 
-struct npu_req {
-	uint32_t magic;
-	uint32_t version;
-	uint32_t type;       /* enum npu_msg_type */
-	uint32_t flags;      /* For CL_RUN: work_dim (1..3) */
-	uint64_t session_id;
-	uint64_t alloc_bytes;/* For CL_BUILD: source length; for CL_RUN: arg order ignored */
-	uint32_t num_inputs; /* For CL_RUN: buffer arg count */
-	uint32_t num_outputs;/* For CL_RUN: 32-bit scalar arg count */
-	union {
-		char model_id[NPU_MAX_NAME];
-		struct npu_cl_launch cl;
-		uint64_t job_id; /* WAIT: session_id identifies the submitting session. */
-	};
-};
-
-#ifdef __cplusplus
-static_assert(sizeof(struct npu_cl_launch) <= NPU_MAX_NAME,
-	      "npu_cl_launch must fit inside model_id slot");
-static_assert(sizeof(struct npu_req) == 104,
-	      "npu_req wire size must stay ABI-compatible");
-#else
-_Static_assert(sizeof(struct npu_cl_launch) <= NPU_MAX_NAME,
-	       "npu_cl_launch must fit inside model_id slot");
-_Static_assert(sizeof(struct npu_req) == 104,
-	       "npu_req wire size must stay ABI-compatible");
-#endif
-
-struct npu_resp_info {
-	uint64_t session_id;
+struct npu_model_info {
 	uint32_t num_inputs;
 	uint32_t num_outputs;
-	uint32_t dmabuf_direct; /* 1 if runtime accepts DMA-BUF fd directly */
-	uint32_t reserved;
+	uint32_t dmabuf_mode; /* enum npu_dmabuf_mode */
 	struct npu_tensor_desc inputs[NPU_MAX_IO];
 	struct npu_tensor_desc outputs[NPU_MAX_IO];
 };
 
-struct npu_resp {
-	uint32_t magic;
-	uint32_t version;
-	int32_t  status;     /* enum npu_status */
-	uint32_t flags;
-	union {
-		uint64_t exec_us;
-		uint64_t job_id; /* SUBMIT */
-	};
-	union {
-		struct npu_resp_info info;
-		struct npu_caps      caps;
-	} payload;
-};
-
-#endif /* NPU_MT6895_PROTO_H */
+#endif /* NPU_MT6895_TYPES_H */

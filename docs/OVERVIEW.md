@@ -29,7 +29,7 @@ npud (bionic, root / CAP_SYS_RAWIO, exclusive /dev/apusys, 30s idle exit)
 - **On-demand & idle reclaim**: `systemd/npu-mt6895.socket` starts `npud` on first connection; after `--idle-timeout` (default `30 s`) with no clients, `npud` exits and the kernel reclaims the **180 MiB** Reviser VLM (`15 × 12 MiB`) back to `0` (~1.7 MiB fixed firmware buffers remain).
 - **Multi-opts instance caching**: Sessions share instances with matching model content, format and options. In-flight jobs keep their model alive until execution finishes. Each session owns its own completion records.
 - The TFLite Neuron delegate requires `libneuron_adapter_mgvi.so` on the K50. The launcher mounts it with the other TFLite dependencies.
-- **TFLite offline tuning**: Verified on `unet_bayer_fast_npu.tflite` (`40/40` nodes delegated): enabling `DEEP_FUSION | LOW_LATENCY` with `priority=110` (`NPU_PRIO_HIGH`) reduced execution latency from `93.35 ms` to `42.99–44.17 ms` and wrote Neuron disk cache files under `cache_dir`.
+- **TFLite offline tuning**: Verified on `unet_bayer_fast_npu.tflite` (`40/40` nodes delegated): enabling `DEEP_FUSION | LOW_LATENCY` with `priority = NPU_PRIO_HIGH` reduced execution latency from `93.35 ms` to `42.99–44.17 ms` and wrote Neuron disk cache files under `cache_dir`.
 
 ## Hardware & Driver Notes
 
@@ -59,7 +59,8 @@ test-npu /run/npu-mt6895/npu.sock /opt/npu-models/unet_bayer_fast_npu.tflite
 ## Verification Baseline (Redmi K50, 2026-12-19)
 
 - Kernel `7.3.6-gd26ec71dfd56-dirty #30`, `CONFIG_MTK_APUSYS_MT6895=m`, `rubens-test npu` 8/8 passed.
-- The v2 daemon rejected a v1 request and reported `backends=0x1f` for DLA, TFLite, MVPU, Graph and EDMA. The TFLite delegate took all 40 nodes of `unet_bayer_fast_npu.tflite`.
+- `npu_get_caps()` reported `backends=0x1f` for DLA, TFLite, MVPU, Graph and EDMA. DLA reported direct DMA-BUF access by default and the copy path with `--no-dmabuf-fd`. TFLite reported the copy path.
+- The TFLite delegate took all 40 nodes of `unet_bayer_fast_npu.tflite`.
 - During a 3.07 s TFLite open, a second connection completed 187 capability queries with a median latency of 342 µs and a maximum of 808 µs in one run.
 - Waiting from a different session or connection left the result available to the owner. Closing a session with 64 outstanding DLA jobs let another client submit once those jobs finished, while the first connection remained open. Idle exit returned the 180 MiB VLM allocation to zero.
 - Pending bring-up items

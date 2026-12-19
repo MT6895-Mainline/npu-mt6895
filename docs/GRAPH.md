@@ -41,13 +41,13 @@ The operator index selects an entry in `operator_codes`. Input and output indice
 ```c
 npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
                                  int enable_cache);
-int npu_graph_run(npu_session *sess, const int *in_fds, size_t num_in,
-                  const int *out_fds, size_t num_out, uint64_t *out_exec_us);
+int npu_run(npu_session *sess, const int *in_fds, size_t num_in,
+            const int *out_fds, size_t num_out, uint64_t *out_exec_us);
 ```
 
 Pass DMA-BUF descriptors in the order of the subgraph's input and output arrays. Close the session with `npu_close()`. See [the device tests](../tests/test_backends.c) for the numerical checks.
 
-Graph sessions support `npu_get_info`, `npu_run` and `npu_submit` / `npu_wait`. The original `npu_graph_run` entry point uses the same queue. The returned descriptors carry the logical byte count, dimensions, dtype, scale and zero point. The JSON format does not specify a layout.
+Graph sessions support `npu_get_info`, `npu_run` and `npu_submit` / `npu_wait`. The returned descriptors carry the logical byte count, dimensions, dtype, scale and zero point. The JSON format does not specify a layout.
 
 With `enable_cache != 0`, byte-identical JSON can share a compiled instance while another cache-enabled session or job still holds it. A zero flag requests a private instance. The daemon releases the compilation when its last session and job finish.
 

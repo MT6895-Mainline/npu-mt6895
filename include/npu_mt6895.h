@@ -5,24 +5,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "npu_proto.h"
+#include "npu_types.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct npu_ctx npu_ctx;
-typedef struct npu_session npu_session;
-
-struct npu_model_info {
-	uint32_t num_inputs;
-	uint32_t num_outputs;
-	uint32_t dmabuf_direct;
-	struct npu_tensor_desc inputs[NPU_MAX_IO];
-	struct npu_tensor_desc outputs[NPU_MAX_IO];
-};
-
-/* Connect to the npu-mt6895 socket (pass NULL for NPU_DEFAULT_SOCK). */
+/* Connect to the npu-mt6895 socket (pass NULL for NPU_DEFAULT_SOCK).
+ * Returns NULL and sets errno on failure. */
 npu_ctx *npu_connect(const char *sock_path);
 void npu_disconnect(npu_ctx *ctx);
 
@@ -40,11 +30,10 @@ npu_session *npu_open_fd(npu_ctx *ctx, int model_fd, uint32_t format,
  * Nonzero enable_cache shares matching live graph instances. */
 npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
 				 int enable_cache);
-int          npu_graph_run(npu_session *sess, const int *in_fds, size_t num_in,
-			   const int *out_fds, size_t num_out, uint64_t *out_exec_us);
 void npu_close(npu_session *sess);
 
-/* Retrieve input/output tensor descriptors for an open session. */
+/* Query current tensor descriptors and DMA-BUF path from the daemon.
+ * DLA can report NPU_DMABUF_UNKNOWN until the first inference. */
 int npu_get_info(const npu_session *sess, struct npu_model_info *info);
 
 /* Ask the server to allocate a fresh DMA-BUF fd sized for tensor I/O. */
@@ -83,7 +72,8 @@ int npu_cl_batch_run(npu_session *sess, uint32_t work_dim, const uint32_t gsz[3]
 int npu_edma_run(npu_ctx *ctx, int src_fd, int dst_fd,
 		 const struct npu_edma_desc *desc, uint64_t *out_exec_us);
 
-/* Last enum npu_status returned on this context (useful after NULL returns). */
+/* Last operation status on this context, including open and close.
+ * Success resets it to NPU_OK. Reading it does not change the status. */
 int npu_last_error(const npu_ctx *ctx);
 
 /* Human-readable error message for enum npu_status codes. */

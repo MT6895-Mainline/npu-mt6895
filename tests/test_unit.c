@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * Host-runnable unit tests for npu-mt6895 core primitives:
- *   - wire protocol / ABI invariants (version = 2)
+ *   - wire protocol / ABI invariants (version = 3)
  *   - one-shot & streaming FNV-1a hashing
  *   - priority scheduler: ordering, FIFO tie-break, timeout, owner auth,
  *     detached-client auto-reclaim, cleanup, and drain
@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "npu_mt6895.h"
+#include "npu_proto.h"
 #include "../daemon/scheduler.h"
 
 struct order_rec {
@@ -73,9 +74,12 @@ static void record_cleanup(void *arg)
 
 static void test_abi_and_hash(void)
 {
-	assert(NPU_PROTO_VERSION == 2u);
-	assert(sizeof(struct npu_req) == 104);
-	assert(sizeof(struct npu_caps) <= sizeof(struct npu_resp_info));
+	assert(NPU_PROTO_VERSION == 3u);
+	assert(sizeof(struct npu_req) == 336);
+	assert(sizeof(struct npu_resp) == 2352);
+	assert(offsetof(struct npu_req, opts) == 40);
+	assert(offsetof(struct npu_model_info, inputs) == 16);
+	assert(offsetof(struct npu_resp_info, inputs) == 24);
 	assert(strcmp(npu_strerror(NPU_ERR_TIMEOUT), "operation timed out") == 0);
 	assert(npu_last_error(NULL) == NPU_ERR_PROTO);
 
@@ -91,6 +95,31 @@ static void test_abi_and_hash(void)
 	h = npu_hash_update(h, msg + 6, strlen(msg) - 6);
 	assert(h == npu_hash_bytes(msg, strlen(msg)));
 	printf("PASS: test_abi_and_hash\n");
+}
+
+static void test_open_opts(void)
+{
+	struct npu_open_opts opts = {
+		.flags = NPU_OPT_LOW_LATENCY, .accel_mode = NPU_ACCEL_NEURON,
+		.priority = NPU_PRIO_LOW, .boost_hint = 80, .boost_duration_ms = 10,
+		.warmup_runs = 2, .exec_timeout_ms = 30, .compile_timeout_ms = 40,
+		.max_partitions = 5, .cache_dir = "/tmp/test", .compile_opts = "option",
+	};
+	struct npu_wire_opts wire;
+	struct npu_open_opts result;
+	assert(npu_validate_opts(&opts) == NPU_OK);
+	npu_encode_opts(&wire, &opts);
+	assert(sizeof(wire) == 292 && wire.priority == 1);
+	assert(offsetof(struct npu_wire_opts, cache_dir) == 36);
+	assert(offsetof(struct npu_wire_opts, compile_opts) == 164);
+	npu_decode_opts(&result, &wire);
+	assert(!memcmp(&opts, &result, sizeof(opts)));
+	result.priority = 90;
+	assert(npu_validate_opts(&result) == NPU_ERR_PROTO);
+	result.priority = NPU_PRIO_DEFAULT;
+	memset(result.cache_dir, 'x', sizeof(result.cache_dir));
+	assert(npu_validate_opts(&result) == NPU_ERR_PROTO);
+	printf("PASS: test_open_opts\n");
 }
 
 static void test_priority_and_fifo(void)
@@ -238,6 +267,7 @@ static void test_session_close(void)
 int main(void)
 {
 	test_abi_and_hash();
+	test_open_opts();
 	test_priority_and_fifo();
 	test_detach_and_timeout();
 	test_session_close();

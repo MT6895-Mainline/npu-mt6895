@@ -108,12 +108,7 @@ static void apply_neuron_qos(void *rt, const struct npu_open_opts *opts)
 		return;
 	struct nr_qos_options qos = {0};
 	qos.preference = (opts->flags & NPU_OPT_LOW_LATENCY) ? 2u : 0u;
-	switch (opts->priority) {
-	case NPU_PRIO_LOW:    qos.priority = 90u;  break;
-	case NPU_PRIO_MEDIUM: qos.priority = 100u; break;
-	case NPU_PRIO_HIGH:   qos.priority = 110u; break;
-	default:              qos.priority = 100u; break;
-	}
+	qos.priority = vendor_priority(opts->priority);
 	qos.boost_value = (opts->boost_hint >= 1 && opts->boost_hint <= 100)
 			  ? (uint8_t)opts->boost_hint : 100u;
 	qos.deadline = opts->exec_timeout_ms;

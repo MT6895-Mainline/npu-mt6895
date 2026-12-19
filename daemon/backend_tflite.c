@@ -237,17 +237,8 @@ static void apply_tfl_options(void *opt, const struct npu_open_opts *opts,
 		g_tfl.options_set_disallow_cpu(opt, true);
 	if (opts->boost_duration_ms && g_tfl.options_set_boost_duration)
 		g_tfl.options_set_boost_duration(opt, opts->boost_duration_ms);
-	if (opts->priority && g_tfl.options_set_exec_priority) {
-		int p = 0;
-		switch (opts->priority) {
-		case NPU_PRIO_LOW:    p = 90;  break;
-		case NPU_PRIO_MEDIUM: p = 100; break;
-		case NPU_PRIO_HIGH:   p = 110; break;
-		default:              p = 0;   break;
-		}
-		if (p)
-			g_tfl.options_set_exec_priority(opt, p);
-	}
+	if (opts->priority && g_tfl.options_set_exec_priority)
+		g_tfl.options_set_exec_priority(opt, vendor_priority(opts->priority));
 	if (opts->warmup_runs && g_tfl.options_set_warmup_runs)
 		g_tfl.options_set_warmup_runs(opt, opts->warmup_runs);
 	if (opts->exec_timeout_ms && g_tfl.options_set_max_exec_timeout)

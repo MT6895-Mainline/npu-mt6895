@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* On-device numerical checks for the v2 EDMA and Graph backends. */
+/* On-device numerical checks for the EDMA and Graph backends. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/dma-buf.h>
@@ -224,7 +224,7 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 	}
 	struct npu_model_info info;
 	if (npu_get_info(s, &info) || info.num_inputs != (uint32_t)n ||
-	    info.num_outputs != 1 || !info.dmabuf_direct ||
+	    info.num_outputs != 1 || info.dmabuf_mode != NPU_DMABUF_DIRECT ||
 	    check_tensor(&info.outputs[0], side, quantized, logistic))
 		goto done;
 	for (int i = 0; i <= n; i++) {
@@ -257,10 +257,8 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 		npu_close(peer);
 		if (!status)
 			status = npu_wait(s, job, 5000, NULL);
-	} else if (quantized || side < 16) {
-		status = npu_run(s, fds, n, fds + n, 1, NULL);
 	} else {
-		status = npu_graph_run(s, fds, n, fds + n, 1, NULL);
+		status = npu_run(s, fds, n, fds + n, 1, NULL);
 	}
 	if (status != NPU_OK) {
 		fprintf(stderr, "Graph %s run failed (%d)\n", op, status);

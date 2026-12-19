@@ -440,17 +440,12 @@ static int rotate_tiles(const struct npu_edma_desc *d, uint32_t src, uint32_t ds
 void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds)
 {
 	struct npu_resp resp;
-	struct npu_edma_desc d;
+	struct npu_edma_desc d = req->edma;
 	void *src_host = NULL, *dst_host = NULL;
 	void *hdr = NULL, *desc_buf = NULL, *desc_cb = NULL;
 
-	if (nfds != 3 || req->alloc_bytes != sizeof(d)) {
-		init_resp(&resp, NPU_ERR_PROTO);
-		goto done;
-	}
-	if (lseek(fds[2], 0, SEEK_SET) < 0 ||
-	    read(fds[2], &d, sizeof(d)) != (ssize_t)sizeof(d)) {
-		init_resp(&resp, NPU_ERR_IO);
+	if (nfds != 2) {
+		init_resp(&resp, NPU_ERR_FDS);
 		goto done;
 	}
 	off_t src_sz = lseek(fds[0], 0, SEEK_END);

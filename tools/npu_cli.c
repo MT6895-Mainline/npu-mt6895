@@ -53,8 +53,8 @@ static void usage(const char *prog)
 {
 	fprintf(stderr,
 		"Usage: %s [--sock PATH] caps\n"
-		"       %s [--sock PATH] info <model_id>\n"
-		"       %s [--sock PATH] run <model_id> [options] --zeros | <in0.bin> [in1.bin ...]\n"
+		"       %s [--sock PATH] info <model_path>\n"
+		"       %s [--sock PATH] run <model_path> [options] --zeros | <in0.bin> [in1.bin ...]\n"
 		"Options for run:\n"
 		"  --deep-fusion          Enable TFLite deep operator fusion\n"
 		"  --low-latency          Enable TFLite low-latency mode\n"
@@ -99,7 +99,8 @@ int main(int argc, char **argv)
 		printf("proto_version=%u\n"
 		       "backends=0x%x (dla=%d tflite=%d mvpu_cl=%d graph=%d edma=%d)\n"
 		       "flags=0x%x (dmabuf_direct=%d async_sched=%d open_fd=%d multi_opts=%d mvpu_batch=%d)\n"
-		       "mdla_cores=%u mvpu_cores=%u max_wg_size=%u max_io=%u max_models=%u\n",
+		       "mdla_cores=%u mvpu_cores=%u max_wg_size=%u max_io=%u "
+		       "max_models=%u max_sessions=%u max_jobs=%u\n",
 		       c.proto_version,
 		       c.backends,
 		       !!(c.backends & NPU_BACKEND_DLA),
@@ -113,7 +114,8 @@ int main(int argc, char **argv)
 		       !!(c.flags & NPU_CAP_OPEN_FD),
 		       !!(c.flags & NPU_CAP_MULTI_OPTS_CACHE),
 		       !!(c.flags & NPU_CAP_MVPU_BATCH),
-		       c.mdla_cores, c.mvpu_cores, c.max_wg_size, c.max_io, c.max_models);
+		       c.mdla_cores, c.mvpu_cores, c.max_wg_size, c.max_io,
+		       c.max_models, c.max_sessions, c.max_jobs);
 		rc = 0;
 		goto out;
 	}
@@ -122,7 +124,7 @@ int main(int argc, char **argv)
 		rc = 2;
 		goto out;
 	}
-	const char *model_id = argv[idx++];
+	const char *model_path = argv[idx++];
 	struct npu_open_opts opts;
 	memset(&opts, 0, sizeof(opts));
 	int use_opts = 0;
@@ -183,16 +185,19 @@ int main(int argc, char **argv)
 		}
 	}
 
-	npu_session *sess = npu_open(ctx, model_id, use_opts ? &opts : NULL);
+	npu_session *sess = npu_open(ctx, model_path, use_opts ? &opts : NULL);
 	if (!sess) {
 		fprintf(stderr, "npu_open(%s) failed: %s\n",
-			model_id, npu_strerror(npu_last_error(ctx)));
+			model_path, npu_strerror(npu_last_error(ctx)));
 		goto out;
 	}
 	struct npu_model_info info;
-	npu_get_info(sess, &info);
+	if (npu_get_info(sess, &info) != NPU_OK) {
+		fprintf(stderr, "npu_get_info failed: %s\n", npu_strerror(npu_last_error(ctx)));
+		goto close_sess;
+	}
 	printf("Model %s: %u input(s), %u output(s)\n",
-	       model_id, info.num_inputs, info.num_outputs);
+	       model_path, info.num_inputs, info.num_outputs);
 	for (uint32_t i = 0; i < info.num_inputs; i++)
 		printf("  input[%u]:  %" PRIu64 " bytes\n", i, info.inputs[i].bytes);
 	for (uint32_t i = 0; i < info.num_outputs; i++)

@@ -107,7 +107,12 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	struct npu_model_info info;
-	npu_get_info(s1, &info);
+	if (npu_get_info(s1, &info) != NPU_OK) {
+		fprintf(stderr, "FAIL: get_info %s\n", npu_strerror(npu_last_error(c1)));
+		npu_close(s1);
+		npu_disconnect(c1);
+		return 1;
+	}
 	printf("PASS: open %s (in=%u out=%u in0=%" PRIu64 " out0=%" PRIu64 ")\n",
 	       model_path, info.num_inputs, info.num_outputs,
 	       info.inputs[0].bytes, info.outputs[0].bytes);
@@ -132,6 +137,13 @@ int main(int argc, char **argv)
 	if (fill_and_run(c1, s1, &info, 0x00, &h0_a, &t0) != NPU_OK) {
 		fprintf(stderr, "FAIL: client1 zeros run\n");
 		fails++;
+	} else if (npu_get_info(s1, &info) != NPU_OK ||
+		   info.dmabuf_mode == NPU_DMABUF_UNKNOWN) {
+		fprintf(stderr, "FAIL: unknown DMA-BUF path after inference\n");
+		fails++;
+	} else {
+		printf("PASS: DMA-BUF path after inference is %s\n",
+		       info.dmabuf_mode == NPU_DMABUF_DIRECT ? "direct" : "copy");
 	}
 	npu_ctx *c2 = npu_connect(sock);
 	npu_session *s2 = c2 ? npu_open(c2, model_path, NULL) : NULL;

@@ -197,7 +197,15 @@ void fill_info(struct npu_resp_info *out, const struct session_entry *s,
 	out->session_id = s->id;
 	out->num_inputs = m->num_inputs;
 	out->num_outputs = m->num_outputs;
-	out->dmabuf_direct = m->is_graph || (!m->is_tflite && g_dmabuf_mode >= 1);
+	if (m->is_graph) {
+		out->dmabuf_mode = NPU_DMABUF_DIRECT;
+	} else if (m->is_tflite) {
+		out->dmabuf_mode = NPU_DMABUF_COPY;
+	} else {
+		int mode = g_dmabuf_mode;
+		out->dmabuf_mode = mode < 0 ? NPU_DMABUF_UNKNOWN :
+				   mode == 0 ? NPU_DMABUF_COPY : NPU_DMABUF_DIRECT;
+	}
 	for (uint32_t i = 0; i < m->num_inputs; i++)
 		out->inputs[i] = m->inputs[i];
 	for (uint32_t i = 0; i < m->num_outputs; i++)
