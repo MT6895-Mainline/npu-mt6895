@@ -1,10 +1,10 @@
 # Dynamic JSON graphs on MT6895
 
-The daemon parses one JSON subgraph and compiles it with the Neuron C API in `libneuronusdk_adapter.mtk.so.6`. The client passes JSON text to `npu_open_graph_json()`. The maximum length is 2 MiB.
+The daemon parses one JSON subgraph and compiles it with the Neuron C API in `libneuronusdk_adapter.mtk.so.6`. The client passes JSON text to `npu_graph_compile_json()`. The maximum length is 2 MiB.
 
 ## Activation types on Redmi K50
 
-**Use quantized UINT8 inputs and outputs for RELU, RELU6 and LOGISTIC on MT6895.** The vendor compiler can return `6` from `NeuronCompilation_finish` for FP32 activations. The daemon now checks these types before compilation. A mismatched graph returns a null session and `npu_last_error(ctx)` reports `NPU_ERR_BACKEND` (-7). The runtime does not silently quantize a floating-point graph.
+**Use quantized UINT8 inputs and outputs for RELU, RELU6 and LOGISTIC on MT6895.** The vendor compiler can return `6` from `NeuronCompilation_finish` for FP32 activations. The daemon now checks these types before compilation. A mismatched graph returns a null graph handle and `npu_last_error(ctx)` reports `NPU_ERR_BACKEND` (-7). The runtime does not silently quantize a floating-point graph.
 
 The following cases ran on the K50 with shape `[1,16,16,4]`. Each activation test exercised all 256 input codes four times. The input represents `x = (code - 128) × 0.125`.
 
@@ -39,14 +39,22 @@ The operator index selects an entry in `operator_codes`. Input and output indice
 ## C API
 
 ```c
-npu_session *npu_open_graph_json(npu_ctx *ctx, const char *json, size_t len,
-                                 const struct npu_open_opts *opts);
-int npu_run(npu_session *sess, const int *in_fds, size_t num_in,
-            const int *out_fds, size_t num_out, struct npu_profile *profile);
+npu_graph_model *graph = npu_graph_compile_json(ctx, json, len, NULL);
+if (!graph)
+    return npu_last_error(ctx);
+npu_inference *infer = npu_graph_inference(graph);
+int rc = npu_run(infer, &input_fd, 1, &output_fd, 1, NULL);
+if (rc == NPU_ERR_TIMEOUT) {
+    uint64_t job = npu_pending_job(infer);
+    while (rc == NPU_ERR_TIMEOUT)
+        rc = npu_wait(infer, job, -1, NULL);
+}
+npu_graph_close(graph);
+return rc;
 ```
 
-Pass DMA-BUF descriptors in the order of the subgraph's input and output arrays. Close the session with `npu_close()`. See [the device tests](../tests/test_backends.c) for the numerical checks.
+Pass DMA-BUF descriptors in the order of the subgraph's input and output arrays. The inference view is valid until `npu_graph_close()`. See [the device tests](../tests/test_backends.c) for the numerical checks.
 
-Graph sessions support `npu_get_info`, `npu_run` and `npu_submit` / `npu_wait`. The returned descriptors carry the logical byte count, dimensions, dtype, scale and zero point. An optional tensor `layout` field accepts `NHWC`, `NCHW` or `FLAT`. It describes the supplied order and causes no data conversion. An omitted layout remains unknown.
+Graph inference views support `npu_get_info`, `npu_run` and `npu_submit` / `npu_wait`. The returned descriptors carry the logical byte count, dimensions, dtype, scale and zero point. An optional tensor `layout` field accepts `NHWC`, `NCHW` or `FLAT`. It describes the supplied order and causes no data conversion. An omitted layout remains unknown.
 
 Byte-identical JSON with matching options can share a compiled instance while another session or job holds it. Set `NPU_OPT_NO_CACHE` in `opts.flags` for a private instance. Use `opts.priority` for scheduling and `opts.compile_opts` for compiler hints. See [applied settings](API.md#checking-applied-settings). The daemon releases the compilation when its last session and job finish.

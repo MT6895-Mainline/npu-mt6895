@@ -22,6 +22,8 @@ Debian app (glibc, video group, no sudo)
 /dev/apusys (mtk-apusys.ko) → APU firmware → MDLA×2 / EDMA / MVPU×1
 ```
 
+DLA and Graph models expose borrowed inference views. Their jobs share the priority scheduler in `npud`, with one running job per compiled instance. EDMA uses a separate device lock. OpenCL kernels execute in `mvpud` with a separate socket and device lock. Even a fully occupied inference worker pool leaves MVPU available. The two daemons share job and transport code.
+
 ## Key Properties
 
 - **Privilege isolation**: `/dev/apusys` requires `CAP_SYS_RAWIO` and stays `0600 root:root`. Clients only need `video` group access to `/run/npu-mt6895/npu.sock`.
@@ -49,13 +51,14 @@ sudo cat /sys/kernel/debug/mt6895-apu-vlm-bytes
 # Graph and EDMA numerical tests without a model file
 test-npu /run/npu-mt6895/npu.sock --backends
 
-# Phone end-to-end client test
-test-npu /run/npu-mt6895/npu.sock /opt/npu-models/unet_bayer_fast_npu.tflite
+# End-to-end inference, concurrent MVPU when available, Graph and EDMA
+sudo npu-neuropilot compile /opt/npu-models/unet_bayer_fast_npu.tflite /tmp/unet.dla
+test-npu /run/npu-mt6895/npu.sock /tmp/unet.dla
 ```
 
 ## IPC
 
-The client and daemon use protocol 6 with one exact-length request and response per RPC. Both sides validate the message type and payload size. A synchronous inference uses 40 request bytes and 48 response bytes. An asynchronous submit and successful wait use 160 bytes in total. These sizes exclude ancillary FD data. Model opens return a session ID and I/O counts. Only `npu_get_info()` transfers tensor descriptors, limited to the active inputs and outputs.
+The client and both daemons use protocol 7 with one exact-length request and response per RPC. Both sides validate the message type and payload size. A synchronous inference uses 40 request bytes and 48 response bytes. An asynchronous submit and successful wait use 160 bytes in total. These sizes exclude ancillary FD data. Model opens return a session ID and I/O counts. OpenCL builds return only the kernel ID. Only `npu_get_info()` transfers tensor descriptors, limited to the active inputs and outputs.
 
 ## Troubleshooting
 

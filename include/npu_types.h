@@ -11,12 +11,6 @@
 #define NPU_MAX_DIMS         8u
 #define NPU_MAX_TENSOR_BYTES (256u * 1024u * 1024u)
 #define NPU_MAX_MODEL_BYTES  (256u * 1024u * 1024u)
-#define NPU_MAX_WARMUP_RUNS  32u
-#define NPU_MAX_BOOST_MS     60000u
-#define NPU_MAX_EXEC_MS      60000u
-#define NPU_MAX_COMPILE_MS   300000u
-#define NPU_MAX_PARTITIONS   1024u
-#define NPU_CACHE_DIR        "/tmp/npu-mt6895"
 #define NPU_CL_MAX_SRC       (64u * 1024u)
 #define NPU_CL_MAX_SCALARS   8u
 
@@ -94,10 +88,9 @@ static inline uint64_t npu_tensor_storage_bytes(const struct npu_tensor_desc *de
 
 /* Capability bits reported by struct npu_caps.backends */
 #define NPU_BACKEND_DLA            (1u << 0)
-#define NPU_BACKEND_TFLITE         (1u << 1)
-#define NPU_BACKEND_MVPU_CL        (1u << 2)
-#define NPU_BACKEND_GRAPH          (1u << 3)
-#define NPU_BACKEND_EDMA           (1u << 4)
+#define NPU_BACKEND_MVPU_CL        (1u << 1)
+#define NPU_BACKEND_GRAPH          (1u << 2)
+#define NPU_BACKEND_EDMA           (1u << 3)
 
 /* Capability feature bits reported by struct npu_caps.flags */
 #define NPU_CAP_DMABUF_DIRECT      (1u << 0)
@@ -105,23 +98,15 @@ static inline uint64_t npu_tensor_storage_bytes(const struct npu_tensor_desc *de
 #define NPU_CAP_OPEN_FD            (1u << 2)
 #define NPU_CAP_MULTI_OPTS_CACHE   (1u << 3)
 #define NPU_CAP_MVPU_BATCH         (1u << 4)
-
 #define NPU_CAP_PROFILE            (1u << 5)
 #define NPU_CAP_EVENTFD            (1u << 6)
 #define NPU_CAP_CANCEL             (1u << 7)
-#define NPU_CAP_CPU                (1u << 8)
-#define NPU_CAP_NEURON             (1u << 9)
+#define NPU_CAP_NEURON             (1u << 8)
 
 struct npu_backend_caps {
 	uint32_t flags;     /* NPU_CAP_* */
 	uint32_t options;   /* supported NPU_OPT_* settings */
 	uint32_t metadata;  /* potentially available NPU_TENSOR_* fields */
-};
-
-enum npu_model_format {
-	NPU_FORMAT_AUTO   = 0,
-	NPU_FORMAT_DLA    = 1,
-	NPU_FORMAT_TFLITE = 2,
 };
 
 struct npu_caps {
@@ -136,41 +121,24 @@ struct npu_caps {
 	uint32_t max_sessions;      /* open handles across all connections */
 	uint32_t max_jobs;          /* queued, running and uncollected jobs */
 	uint32_t max_workers;       /* simultaneous scheduled inferences */
-	struct npu_backend_caps dla, tflite, graph, mvpu, edma;
+	struct npu_backend_caps dla, graph, mvpu, edma;
 };
 
-/* Flags for struct npu_open_opts.flags */
-#define NPU_OPT_DEEP_FUSION        (1u << 0)
-#define NPU_OPT_LOW_LATENCY        (1u << 1)
-#define NPU_OPT_DISALLOW_CPU       (1u << 2)
-#define NPU_OPT_DISABLE_FP16       (1u << 3) /* FP16 for FP32 models is enabled by default */
+/* Boolean requests in npu_open_opts.flags. */
+#define NPU_OPT_NO_CACHE           (1u << 0) /* private live instance */
+#define NPU_OPT_LOW_LATENCY        (1u << 1) /* DLA QoS */
 
-#define NPU_OPT_NO_CACHE           (1u << 4) /* private live instance */
-
-/* Additional bits for capabilities, required settings and option status.
- * The associated npu_open_opts field requests each setting. */
-#define NPU_OPT_ACCEL_MODE         (1u << 5)
-#define NPU_OPT_PRIORITY           (1u << 6)
-#define NPU_OPT_BOOST_HINT         (1u << 7)
-#define NPU_OPT_BOOST_DURATION     (1u << 8)
-#define NPU_OPT_WARMUP_RUNS        (1u << 9)
-#define NPU_OPT_EXEC_TIMEOUT       (1u << 10)
-#define NPU_OPT_COMPILE_TIMEOUT    (1u << 11)
-#define NPU_OPT_MAX_PARTITIONS     (1u << 12)
-#define NPU_OPT_CACHE_DIR          (1u << 13)
-#define NPU_OPT_COMPILE_OPTS       (1u << 14)
+/* Nonzero fields request these settings. Together with the flags above
+ * they form the capability, required and option status masks. */
+#define NPU_OPT_PRIORITY           (1u << 2)
+#define NPU_OPT_BOOST_HINT         (1u << 3)
+#define NPU_OPT_COMPILE_OPTS       (1u << 4)
 
 enum npu_execution_priority {
 	NPU_PRIO_DEFAULT = 0,
 	NPU_PRIO_LOW     = 1,
 	NPU_PRIO_MEDIUM  = 2,
 	NPU_PRIO_HIGH    = 3,
-};
-
-enum npu_accel_mode {
-	NPU_ACCEL_AUTO   = 0,
-	NPU_ACCEL_NEURON = 1,
-	NPU_ACCEL_CPU    = 2,
 };
 
 enum npu_edma_op {
@@ -192,22 +160,18 @@ struct npu_edma_desc {
 };
 
 struct npu_open_opts {
-	uint32_t flags;             /* boolean NPU_OPT_* settings */
+	uint32_t flags;             /* NPU_OPT_NO_CACHE or NPU_OPT_LOW_LATENCY */
 	uint32_t required;          /* requested settings that must succeed */
-	uint32_t accel_mode;        /* enum npu_accel_mode */
 	uint32_t priority;          /* enum npu_execution_priority */
-	uint32_t boost_hint;        /* 0 = default (100), 1..100 */
-	uint32_t boost_duration_ms; /* 0 = unset */
-	uint32_t warmup_runs;       /* 0 = unset */
-	uint32_t exec_timeout_ms;   /* 0 = unset */
-	uint32_t compile_timeout_ms;/* 0 = unset */
-	uint32_t max_partitions;    /* 0 = unset */
-	char     cache_dir[128];    /* empty or NPU_CACHE_DIR */
-	char     compile_opts[128]; /* optional compiler option string */
+	uint32_t boost_hint;        /* DLA QoS, 0 = default, 1..100 */
+	char     compile_opts[128]; /* optional Graph compiler string */
 };
 
 typedef struct npu_ctx npu_ctx;
-typedef struct npu_session npu_session;
+typedef struct npu_dla_model npu_dla_model;
+typedef struct npu_graph_model npu_graph_model;
+typedef struct npu_inference npu_inference;
+typedef struct npu_cl_kernel npu_cl_kernel;
 
 enum npu_dmabuf_mode {
 	NPU_DMABUF_UNKNOWN = 0, /* DLA has not probed DMA-BUF support yet */

@@ -513,27 +513,21 @@ static int rotate_tiles(const struct npu_edma_desc *d, uint32_t src, uint32_t ds
 	return 0;
 }
 
-void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, uint64_t queue_us)
+int edma_run(void *arg, struct npu_profile *profile)
 {
-	struct npu_resp resp;
-	struct npu_edma_desc d = req->edma;
-	struct npu_profile profile = {
-		.queue_us = queue_us,
-		.flags = NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER | NPU_PROFILE_DIRECT,
-	};
+	struct edma_job *job = arg;
+	struct npu_edma_desc d = job->desc;
+	int status;
+	profile->flags |= NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER | NPU_PROFILE_DIRECT;
 	void *src_host = NULL, *dst_host = NULL;
 	struct edma_workspace *ws = NULL;
 
-	if (nfds != 2) {
-		init_resp(&resp, NPU_ERR_FDS);
-		goto done;
-	}
-	off_t src_sz = lseek(fds[0], 0, SEEK_END);
-	off_t dst_sz = lseek(fds[1], 0, SEEK_END);
+	off_t src_sz = lseek(job->src, 0, SEEK_END);
+	off_t dst_sz = lseek(job->dst, 0, SEEK_END);
 	if (src_sz <= 0 || dst_sz <= 0 ||
 	    (uint64_t)src_sz > NPU_MAX_TENSOR_BYTES ||
 	    (uint64_t)dst_sz > NPU_MAX_TENSOR_BYTES) {
-		init_resp(&resp, NPU_ERR_SIZE);
+		status = NPU_ERR_SIZE;
 		goto done;
 	}
 
@@ -541,22 +535,22 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, 
 	if (rc == NPU_OK)
 		rc = ensure_edma_loaded();
 	if (rc != NPU_OK) {
-		init_resp(&resp, rc);
+		status = rc;
 		goto done;
 	}
 
-	src_host = g_edma.mem_import(g_edma.session, fds[0], (uint32_t)src_sz);
-	dst_host = g_edma.mem_import(g_edma.session, fds[1], (uint32_t)dst_sz);
+	src_host = g_edma.mem_import(g_edma.session, job->src, (uint32_t)src_sz);
+	dst_host = g_edma.mem_import(g_edma.session, job->dst, (uint32_t)dst_sz);
 	if (!src_host || !dst_host) {
 		fprintf(stderr, "npud: EDMA memImport failed (src=%p dst=%p)\n",
 			src_host, dst_host);
-		init_resp(&resp, NPU_ERR_BACKEND);
+		status = NPU_ERR_BACKEND;
 		goto done;
 	}
 	uint32_t src_iova, dst_iova;
 	if (!edma_iova32(g_edma.mem_get_info(g_edma.session, src_host, 1), src_sz, &src_iova) ||
 	    !edma_iova32(g_edma.mem_get_info(g_edma.session, dst_host, 1), dst_sz, &dst_iova)) {
-		init_resp(&resp, NPU_ERR_SIZE);
+		status = NPU_ERR_SIZE;
 		goto done;
 	}
 
@@ -568,7 +562,7 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, 
 	case NPU_EDMA_COPY:
 		t.info_type = 4;
 		if (g_edma.qdsize(4, &t) != DATA_DESC_BYTES || g_edma.qdnum(4, &t) != 1) {
-			init_resp(&resp, NPU_ERR_BACKEND);
+			status = NPU_ERR_BACKEND;
 			goto done;
 		}
 		dsize = DATA_DESC_BYTES * COPY_BATCH;
@@ -623,28 +617,27 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, 
 		break;
 	}
 	default:
-		init_resp(&resp, NPU_ERR_PROTO);
+		status = NPU_ERR_PROTO;
 		goto done;
 	}
 
 	if (!dnum || !dsize || dsize > NPU_MAX_TENSOR_BYTES || dnum > dsize / DATA_DESC_BYTES) {
-		init_resp(&resp, NPU_ERR_PROTO);
+		status = NPU_ERR_PROTO;
 		goto done;
 	}
 
 	ws = &workspaces[d.op];
 	rc = prepare_workspace(ws, dsize);
 	if (rc) {
-		init_resp(&resp, rc);
+		status = rc;
 		goto done;
 	}
 	if (d.op == NPU_EDMA_COPY || d.op == NPU_EDMA_ROTATE) {
 		if (d.op == NPU_EDMA_COPY)
-			rc = copy_rows(&d, src_iova, dst_iova, ws, &profile);
+			rc = copy_rows(&d, src_iova, dst_iova, ws, profile);
 		else
-			rc = rotate_tiles(&d, src_iova, dst_iova, ws, &profile);
-		init_resp(&resp, rc ? NPU_ERR_BACKEND : NPU_OK);
-		resp.profile = profile;
+			rc = rotate_tiles(&d, src_iova, dst_iova, ws, profile);
+		status = rc ? NPU_ERR_BACKEND : NPU_OK;
 		goto done;
 	}
 	int frc = -1;
@@ -659,25 +652,22 @@ void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, 
 	if (frc != 0) {
 		fprintf(stderr, "npud: EDMA fillDesc failed op=%u hwver=0x%02x\n",
 			d.op, g_edma.hwver);
-		init_resp(&resp, NPU_ERR_BACKEND);
+		status = NPU_ERR_BACKEND;
 		goto done;
 	}
 
-	int result = edma_submit_2buf(ws, dnum, dsize, &profile);
-	init_resp(&resp, result ? NPU_ERR_BACKEND : NPU_OK);
-	resp.profile = profile;
+	int result = edma_submit_2buf(ws, dnum, dsize, profile);
+	status = result ? NPU_ERR_BACKEND : NPU_OK;
 
 done:
 	/* Do not retain oversized scratch allocations or a failed submission. */
-	if (ws && (resp.status != NPU_OK || ws->capacity > 65536))
+	if (ws && (status != NPU_OK || ws->capacity > 65536))
 		release_workspace(ws);
 	if (src_host && g_edma.mem_unimport)
 		g_edma.mem_unimport(g_edma.session, src_host);
 	if (dst_host && g_edma.mem_unimport)
 		g_edma.mem_unimport(g_edma.session, dst_host);
-	for (size_t i = 0; i < nfds; i++)
-		close(fds[i]);
-	send_resp(cfd, req->type, &resp, NULL, 0);
+	return status;
 }
 
 void edma_release_all(void)

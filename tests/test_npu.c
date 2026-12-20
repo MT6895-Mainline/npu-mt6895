@@ -14,6 +14,7 @@
 #include "npu_mt6895.h"
 
 int test_backends(npu_ctx *ctx);
+int test_mvpu_overlap(npu_ctx *ctx, npu_inference *infer, const struct npu_model_info *info);
 
 static void dmabuf_sync(int fd, uint64_t flags)
 {
@@ -32,7 +33,7 @@ static uint64_t fnv1a(const uint8_t *data, size_t len)
 	return h;
 }
 
-static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_info *info,
+static int fill_and_run(npu_ctx *ctx, npu_inference *infer, const struct npu_model_info *info,
 			uint8_t fill_byte, uint64_t *out_hash, uint64_t *out_us)
 {
 	int in_fd = -1, out_fd = -1;
@@ -46,8 +47,8 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 	if (pi == MAP_FAILED || po == MAP_FAILED)
 		return -1;
 	dmabuf_sync(in_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-	/* Repeating 0x33 gives an FP32 value near zero. Use a ramp that
-	 * survives the vendor's FP16 relaxation on floating-point models. */
+	/* DLA often omits dtype. The fallback pattern 0x3f3f3f3f is finite
+	 * and nonzero both as FP32 and as two FP16 values. */
 	if (fill_byte && info->inputs[0].dtype == NPU_DTYPE_FP32) {
 		for (size_t i = 0; i < in_sz / sizeof(float); i++)
 			((float *)pi)[i] = (float)(i % 256) / 256.0f;
@@ -65,12 +66,9 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 	dmabuf_sync(out_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
 	struct npu_profile profile = {0};
-	int rc = npu_run(sess, &in_fd, 1, &out_fd, 1, &profile);
+	int rc = npu_run(infer, &in_fd, 1, &out_fd, 1, &profile);
 	if (!rc && (profile.flags & ~NPU_PROFILE_DIRECT) != (NPU_PROFILE_QUEUE | NPU_PROFILE_TRANSFER | NPU_PROFILE_EXEC))
 		rc = NPU_ERR_PROTO;
-	if (!rc && info->backend == NPU_BACKEND_TFLITE)
-		printf("TFLite direct=%d transfer=%" PRIu64 " us\n",
-		       !!(profile.flags & NPU_PROFILE_DIRECT), profile.transfer_us);
 	*out_us = profile.exec_us;
 	if (rc == NPU_OK) {
 		dmabuf_sync(out_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
@@ -87,7 +85,7 @@ static int fill_and_run(npu_ctx *ctx, npu_session *sess, const struct npu_model_
 int main(int argc, char **argv)
 {
 	const char *sock = argc >= 2 ? argv[1] : NPU_DEFAULT_SOCK;
-	const char *model_path = argc >= 3 ? argv[2] : "/opt/npu-models/unet_bayer_fast_npu.tflite";
+	const char *model_path = argc >= 3 ? argv[2] : "/opt/npu-models/unet_bayer_fast_npu.dla";
 	int fails = 0;
 
 	npu_ctx *c1 = npu_connect(sock);
@@ -101,7 +99,7 @@ int main(int argc, char **argv)
 		return fails ? 1 : 0;
 	}
 	int empty = memfd_create("empty-model", MFD_CLOEXEC);
-	if (empty < 0 || npu_open_fd(c1, empty, NPU_FORMAT_AUTO, NULL) != NULL ||
+	if (empty < 0 || npu_dla_open_fd(c1, empty, NULL) != NULL ||
 	    npu_last_error(c1) != NPU_ERR_SIZE) {
 		fprintf(stderr, "FAIL: expected NPU_ERR_SIZE for empty model\n");
 		fails++;
@@ -111,15 +109,17 @@ int main(int argc, char **argv)
 	if (empty >= 0)
 		close(empty);
 
-	npu_session *s1 = npu_open(c1, model_path, NULL);
+	npu_dla_model *model1 = npu_dla_open(c1, model_path, NULL);
+	npu_inference *s1 = npu_dla_inference(model1);
 	if (!s1) {
 		fprintf(stderr, "FAIL: open %s\n", model_path);
+		npu_disconnect(c1);
 		return 1;
 	}
 	struct npu_model_info info;
-	if (npu_get_info(s1, &info) != NPU_OK) {
+	if (npu_get_info(s1, &info) != NPU_OK || info.backend != NPU_BACKEND_DLA) {
 		fprintf(stderr, "FAIL: get_info %s\n", npu_strerror(npu_last_error(c1)));
-		npu_close(s1);
+		npu_dla_close(model1);
 		npu_disconnect(c1);
 		return 1;
 	}
@@ -156,13 +156,14 @@ int main(int argc, char **argv)
 		       info.dmabuf_mode == NPU_DMABUF_DIRECT ? "direct" : "copy");
 	}
 	npu_ctx *c2 = npu_connect(sock);
-	npu_session *s2 = c2 ? npu_open(c2, model_path, NULL) : NULL;
+	npu_dla_model *model2 = c2 ? npu_dla_open(c2, model_path, NULL) : NULL;
+	npu_inference *s2 = npu_dla_inference(model2);
 	if (!s2) {
 		fprintf(stderr, "FAIL: client2 open %s\n", model_path);
 		fails++;
 	} else {
 		if (fill_and_run(c2, s2, &info, 0x00, &h0_b, &t1) != NPU_OK ||
-		    fill_and_run(c2, s2, &info, 0x33, &h1, &t2) != NPU_OK) {
+		    fill_and_run(c2, s2, &info, 0x3f, &h1, &t2) != NPU_OK) {
 			fprintf(stderr, "FAIL: client2 run\n");
 			fails++;
 		} else {
@@ -177,10 +178,9 @@ int main(int argc, char **argv)
 				fails++;
 			}
 		}
-		/* Abrupt disconnect without npu_close() to verify server cleanup. */
-		free(s2);
-		npu_disconnect(c2);
 	}
+	npu_dla_close(model2);
+	npu_disconnect(c2);
 
 	/* Original client session must still work after peer disconnect. */
 	uint64_t h0_c = 0, t3 = 0;
@@ -191,7 +191,8 @@ int main(int argc, char **argv)
 		printf("PASS: post-disconnect run matches (%" PRIu64 " us)\n", t3);
 	}
 
-	npu_close(s1);
+	fails += test_mvpu_overlap(c1, s1, &info);
+	npu_dla_close(model1);
 
 	fails += test_backends(c1);
 	npu_disconnect(c1);

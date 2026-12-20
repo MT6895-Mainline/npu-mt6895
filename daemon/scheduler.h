@@ -5,29 +5,19 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include "npu_types.h"
+#include "job.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef int (*npu_job_fn)(void *arg, int *status_out, struct npu_profile *profile);
-typedef void (*npu_job_cleanup_fn)(void *arg);
-
 struct npu_scheduler;
 
-/* Scheduler uses the same stable model indices as the daemon registry. */
-#define MAX_MODEL_INSTANCES 64
+#define NPU_SCHED_RESOURCES 64
 
-uint64_t now_us(void);
 int npu_sched_cancel(struct npu_scheduler *sched, int client, uint64_t session, uint64_t id);
 
-/* Deterministic 64-bit FNV-1a hash (one-shot and streaming). */
-uint64_t npu_hash_init(void);
-uint64_t npu_hash_update(uint64_t h, const void *data, size_t len);
-uint64_t npu_hash_bytes(const void *data, size_t len);
-
-/* Start a worker pool with a shared queue. One active job per model. */
+/* Start a worker pool with a shared queue. One active job per resource. */
 struct npu_scheduler *npu_sched_create(size_t max_jobs, size_t workers, uint32_t timeout_ms);
 
 /* Expire queued work independently of blocked workers. False indicates a
@@ -43,8 +33,8 @@ void npu_sched_destroy(struct npu_scheduler *sched);
  * Returns npu_status. On success the caller owns the optional event fd.
  */
 int npu_sched_submit(struct npu_scheduler *sched, int owner_client, uint64_t owner_session,
-		     size_t model_idx, int priority, npu_job_fn fn, npu_job_cleanup_fn cleanup,
-		     void *arg, uint64_t *out_job_id, int *out_event_fd);
+		     size_t resource, int priority, struct npu_job job,
+		     uint64_t *out_job_id, int *out_event_fd);
 
 /*
  * Wait for a completed job owned by this exact (client, session) pair.

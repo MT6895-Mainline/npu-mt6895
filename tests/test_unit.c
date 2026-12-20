@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 /*
  * Host-runnable unit tests for npu-mt6895 core primitives:
- *   - wire protocol / ABI invariants (version = 6)
+ *   - wire protocol / ABI invariants
  *   - one-shot & streaming FNV-1a hashing
  *   - priority scheduler: ordering, FIFO tie-break, timeout, owner auth,
  *     detached-client auto-reclaim, cleanup, and drain
@@ -37,7 +37,7 @@ struct job_arg {
 	int *gate_release;
 };
 
-static int record_job(void *arg, int *status_out, struct npu_profile *profile)
+static int record_job(void *arg, struct npu_profile *profile)
 {
 	struct job_arg *j = (struct job_arg *)arg;
 	if (j->gate_started) {
@@ -59,9 +59,8 @@ static int record_job(void *arg, int *status_out, struct npu_profile *profile)
 	if (j->rec->count < 16)
 		j->rec->items[j->rec->count++] = j->tag;
 	pthread_mutex_unlock(&j->rec->mu);
-	*status_out = j->ret_status;
 	profile->exec_us = j->ret_exec_us;
-	return 0;
+	return j->ret_status;
 }
 
 static void record_cleanup(void *arg)
@@ -72,14 +71,19 @@ static void record_cleanup(void *arg)
 	pthread_mutex_unlock(&j->rec->mu);
 }
 
+static struct npu_job test_job(struct job_arg *arg)
+{
+	return (struct npu_job){ .run = record_job, .cleanup = record_cleanup, .arg = arg };
+}
+
 static void test_abi_and_hash(void)
 {
-	assert(NPU_PROTO_VERSION == 6u);
+	assert(NPU_PROTO_VERSION == 7u);
 	assert(sizeof(struct npu_req) == 352);
-	assert(sizeof(struct npu_resp) == 3936);
+	assert(sizeof(struct npu_resp) == 3784);
 	assert(offsetof(struct npu_req, opts) == 40);
-	assert(offsetof(struct npu_model_info, inputs) == 328);
-	assert(offsetof(struct npu_resp_info, tensors) == 336);
+	assert(offsetof(struct npu_model_info, inputs) == 176);
+	assert(offsetof(struct npu_resp_info, tensors) == 184);
 	struct npu_req req = { .type = NPU_MSG_RUN };
 	struct npu_resp resp = { .type = NPU_MSG_RUN };
 	assert(npu_req_bytes(&req) == 40 && npu_resp_bytes(&resp, sizeof(resp)) == 48);
@@ -89,13 +93,19 @@ static void test_abi_and_hash(void)
 	assert(npu_resp_bytes(&resp, sizeof(resp)) == 16);
 	resp.status = NPU_OK;
 	req.type = NPU_MSG_CL_RUN;
-	req.num_inputs = 3;
+	req.num_buffers = 3;
 	assert(npu_req_bytes(&req) == 144);
-	req.num_inputs = NPU_MAX_IO + 1;
+	req.num_buffers = NPU_MAX_IO + 1;
 	assert(!npu_req_bytes(&req));
+	resp.type = NPU_MSG_CL_BUILD;
+	assert(npu_resp_bytes(&resp, sizeof(resp)) == 24);
+	resp.type = NPU_MSG_DLA_OPEN;
+	assert(npu_resp_bytes(&resp, sizeof(resp)) == 32);
+	resp.type = NPU_MSG_GRAPH_COMPILE;
+	assert(npu_resp_bytes(&resp, sizeof(resp)) == 32);
 	resp.type = NPU_MSG_INFO;
 	resp.info.num_inputs = resp.info.num_outputs = 1;
-	assert(!npu_resp_bytes(&resp, 351) && npu_resp_bytes(&resp, sizeof(resp)) == 576);
+	assert(!npu_resp_bytes(&resp, 199) && npu_resp_bytes(&resp, sizeof(resp)) == 424);
 	resp.info.num_outputs = NPU_MAX_IO + 1;
 	assert(!npu_resp_bytes(&resp, sizeof(resp)));
 	assert(strcmp(npu_strerror(NPU_ERR_TIMEOUT), "operation timed out") == 0);
@@ -104,7 +114,7 @@ static void test_abi_and_hash(void)
 	struct npu_open_opts a = { .boost_hint = 80 };
 	struct npu_open_opts b = a;
 	assert(npu_hash_bytes(&a, sizeof(a)) == npu_hash_bytes(&b, sizeof(b)));
-	b.flags |= NPU_OPT_DEEP_FUSION;
+	b.flags |= NPU_OPT_NO_CACHE;
 	assert(npu_hash_bytes(&a, sizeof(a)) != npu_hash_bytes(&b, sizeof(b)));
 
 	const char *msg = "hello-npu-mt6895";
@@ -134,67 +144,30 @@ static void test_dma_bounds(void)
 
 static void test_open_opts(void)
 {
-	struct npu_open_opts opts = {
-		.flags = NPU_OPT_LOW_LATENCY, .accel_mode = NPU_ACCEL_NEURON,
-		.priority = NPU_PRIO_LOW, .boost_hint = 80, .boost_duration_ms = 10,
-		.warmup_runs = 2, .exec_timeout_ms = 30, .compile_timeout_ms = 40,
-		.max_partitions = 5, .cache_dir = NPU_CACHE_DIR, .compile_opts = "option",
-	};
-	struct npu_wire_opts wire;
-	struct npu_open_opts result;
-	assert(npu_validate_opts(&opts) == NPU_OK);
-	npu_encode_opts(&wire, &opts);
-	assert(sizeof(wire) == 296 && wire.priority == 1);
-	assert(offsetof(struct npu_wire_opts, cache_dir) == 40);
-	assert(offsetof(struct npu_wire_opts, compile_opts) == 168);
-	npu_decode_opts(&result, &wire);
-	assert(!memcmp(&opts, &result, sizeof(opts)));
-	result.priority = 90;
-	assert(npu_validate_opts(&result) == NPU_ERR_PROTO);
-	result.priority = NPU_PRIO_DEFAULT;
-	memset(result.cache_dir, 'x', sizeof(result.cache_dir));
-	assert(npu_validate_opts(&result) == NPU_ERR_PROTO);
-	printf("PASS: test_open_opts\n");
-}
+	struct npu_req req = { .type = NPU_MSG_DLA_OPEN };
+	assert(npu_req_bytes(&req) == 40);
+	req.flags = sizeof(req.opts);
+	assert(npu_req_bytes(&req) == 184);
+	req.type = NPU_MSG_GRAPH_COMPILE;
+	assert(npu_req_bytes(&req) == 184);
 
-static void test_quantization(void)
-{
-	/* Small metadata-only FlatBuffer. Both I/O indices select tensor 0.
-	 * Include a negative vtable displacement and a genuine zero point of 0. */
-	uint8_t data[160] = {
-		[0] = 20, [4] = 'T','F','L','3',
-		[8] = 10,0,8,0,0,0,0,0,4,0, [20] = 12, [24] = 4, /* Model */
-		[28] = 1, [32] = 16, /* subgraphs */
-		[36] = 10,0,16,0,4,0,8,0,12,0, [48] = 12, [52] = 12, [56] = 16, [60] = 12,
-		[64] = 1, [68] = 12, [72] = 1, /* tensors and I/O indices */
-		[80] = 248,255,255,255, [84] = 32, /* Tensor */
-		[88] = 14,0,8,0,0,0,0,0,0,0,0,0,4,0,
-		[104] = 12,0,12,0,0,0,0,0,4,0,8,0, [116] = 12, [120] = 8, [124] = 16,
-		[128] = 1, [132] = 0,0,0,62, /* scale = .125 */
-		[140] = 1, /* one int64 zero point */
+	struct npu_open_opts opts = {
+		.flags = NPU_OPT_LOW_LATENCY | NPU_OPT_NO_CACHE,
+		.required = NPU_OPT_BOOST_HINT,
+		.priority = NPU_PRIO_LOW, .boost_hint = 80,
 	};
-	struct model_entry m = { .path = "/tmp/npud-quant-XXXXXX" };
-	int fd = mkstemp(m.path);
-	assert(fd >= 0);
-	assert(write(fd, data, sizeof(data)) == sizeof(data));
-	tflite_read_quantization(&m, 1, 1);
-	assert(m.inputs[0].flags == NPU_TENSOR_QUANTIZATION);
-	assert(m.inputs[0].scale == 0.125f && m.inputs[0].zero_point == 0);
-	assert(m.outputs[0].scale == 0.125f);
-	/* Per-axis data and truncated data must not look like valid scalars. */
-	m.inputs[0].flags = 0;
-	data[128] = 2;
-	assert(pwrite(fd, data, sizeof(data), 0) == sizeof(data));
-	tflite_read_quantization(&m, 1, 1);
-	assert(!m.inputs[0].flags);
-	data[128] = 1;
-	assert(pwrite(fd, data, sizeof(data), 0) == sizeof(data));
-	assert(ftruncate(fd, 149) == 0);
-	tflite_read_quantization(&m, 1, 1);
-	assert(!m.inputs[0].flags);
-	close(fd);
-	unlink(m.path);
-	printf("PASS: test_quantization\n");
+	assert(npu_validate_opts(&opts) == NPU_OK);
+	assert(npu_requested_opts(&opts) == (opts.flags | NPU_OPT_PRIORITY | NPU_OPT_BOOST_HINT));
+	opts.priority = 90;
+	assert(npu_validate_opts(&opts) == NPU_ERR_PROTO);
+	opts = (struct npu_open_opts){ .required = NPU_OPT_COMPILE_OPTS };
+	assert(npu_validate_opts(&opts) == NPU_ERR_PROTO);
+	strcpy(opts.compile_opts, "option");
+	assert(npu_validate_opts(&opts) == NPU_OK);
+	assert(npu_requested_opts(&opts) == NPU_OPT_COMPILE_OPTS);
+	memset(opts.compile_opts, 'x', sizeof(opts.compile_opts));
+	assert(npu_validate_opts(&opts) == NPU_ERR_PROTO);
+	printf("PASS: test_open_opts\n");
 }
 
 static void test_priority_and_fifo(void)
@@ -218,14 +191,14 @@ static void test_priority_and_fifo(void)
 	int prios[5] = { 0, NPU_PRIO_LOW, NPU_PRIO_MEDIUM, NPU_PRIO_HIGH, NPU_PRIO_MEDIUM };
 	uint64_t ids[5] = {0};
 
-	assert(npu_sched_submit(s, 1, 101, 0, prios[0], record_job, record_cleanup, &jobs[0], &ids[0], NULL) == 0);
+	assert(npu_sched_submit(s, 1, 101, 0, prios[0], test_job(&jobs[0]), &ids[0], NULL) == 0);
 	pthread_mutex_lock(&rec.mu);
 	while (!gate_started)
 		pthread_cond_wait(&gate_cv, &rec.mu);
 	pthread_mutex_unlock(&rec.mu);
 
 	for (int i = 1; i < 5; i++)
-		assert(npu_sched_submit(s, 1, 101, 0, prios[i], record_job, record_cleanup, &jobs[i], &ids[i], NULL) == 0);
+		assert(npu_sched_submit(s, 1, 101, 0, prios[i], test_job(&jobs[i]), &ids[i], NULL) == 0);
 	assert(npu_sched_queued(s) == 4);
 
 	/* Poll while blocked must return timeout (-2); wrong owner must return -1. */
@@ -274,7 +247,7 @@ static void test_detach_and_timeout(void)
 	/* 1. Timeout then wait succeeds. */
 	struct job_arg j1 = { &rec, 77, 60, NPU_ERR_BACKEND, 1234, NULL, NULL, NULL };
 	uint64_t id1 = 0;
-	assert(npu_sched_submit(s, 3, 301, 0, NPU_PRIO_MEDIUM, record_job, record_cleanup, &j1, &id1, NULL) == 0);
+	assert(npu_sched_submit(s, 3, 301, 0, NPU_PRIO_MEDIUM, test_job(&j1), &id1, NULL) == 0);
 	assert(npu_sched_wait(s, 3, 301, id1, 10, NULL, NULL) == -2);
 
 	int st = 0;
@@ -286,8 +259,8 @@ static void test_detach_and_timeout(void)
 	struct job_arg j2 = { &rec, 88, 0, NPU_OK, 50, NULL, NULL, NULL };
 	struct job_arg j3 = { &rec, 89, 50, NPU_OK, 60, NULL, NULL, NULL };
 	uint64_t id2 = 0, id3 = 0;
-	assert(npu_sched_submit(s, 7, 701, 0, NPU_PRIO_MEDIUM, record_job, record_cleanup, &j2, &id2, NULL) == 0);
-	assert(npu_sched_submit(s, 7, 701, 0, NPU_PRIO_MEDIUM, record_job, record_cleanup, &j3, &id3, NULL) == 0);
+	assert(npu_sched_submit(s, 7, 701, 0, NPU_PRIO_MEDIUM, test_job(&j2), &id2, NULL) == 0);
+	assert(npu_sched_submit(s, 7, 701, 0, NPU_PRIO_MEDIUM, test_job(&j3), &id3, NULL) == 0);
 	npu_sched_detach_client(s, 7);
 	assert(npu_sched_wait(s, 7, 701, id2, 0, NULL, NULL) == -1);
 	assert(npu_sched_wait(s, 7, 701, id3, 0, NULL, NULL) == -1);
@@ -313,21 +286,17 @@ static void test_parallel_models(void)
 	struct npu_scheduler *s = npu_sched_create(5, 2, DEFAULT_JOB_TIMEOUT_MS);
 	assert(s);
 	uint64_t running, queued, canceled, independent;
-	assert(!npu_sched_submit(s, 1, 11, 0, NPU_PRIO_LOW, record_job, record_cleanup,
-				  &blocked, &running, NULL));
+	assert(!npu_sched_submit(s, 1, 11, 0, NPU_PRIO_LOW, test_job(&blocked), &running, NULL));
 	pthread_mutex_lock(&rec.mu);
 	while (!started)
 		pthread_cond_wait(&gate, &rec.mu);
 	pthread_mutex_unlock(&rec.mu);
 
 	/* Canceling a queued job must not clear the running instance's busy bit. */
-	assert(!npu_sched_submit(s, 2, 22, 0, NPU_PRIO_HIGH, record_job, record_cleanup,
-				  &same, &canceled, NULL));
+	assert(!npu_sched_submit(s, 2, 22, 0, NPU_PRIO_HIGH, test_job(&same), &canceled, NULL));
 	assert(!npu_sched_cancel(s, 2, 22, canceled));
-	assert(!npu_sched_submit(s, 2, 22, 0, NPU_PRIO_HIGH, record_job, record_cleanup,
-				  &same, &queued, NULL));
-	assert(!npu_sched_submit(s, 1, 33, 1, NPU_PRIO_LOW, record_job, record_cleanup,
-				  &other, &independent, NULL));
+	assert(!npu_sched_submit(s, 2, 22, 0, NPU_PRIO_HIGH, test_job(&same), &queued, NULL));
+	assert(!npu_sched_submit(s, 1, 33, 1, NPU_PRIO_LOW, test_job(&other), &independent, NULL));
 	assert(!npu_sched_wait(s, 1, 33, independent, 2000, NULL, NULL));
 	assert(npu_sched_queued(s) == 1);
 	/* Simulate the hard watchdog threshold without sleeping. The job
@@ -360,21 +329,21 @@ static void test_session_close(void)
 	assert(s);
 	uint64_t done, running, queued, peer, extra;
 	int event_fd = -1;
-	assert(!npu_sched_submit(s, 1, 10, 0, 1, record_job, record_cleanup, &fast, &done, NULL));
-	assert(!npu_sched_submit(s, 1, 10, 0, 1, record_job, record_cleanup, &slow, &running, &event_fd));
+	assert(!npu_sched_submit(s, 1, 10, 0, 1, test_job(&fast), &done, NULL));
+	assert(!npu_sched_submit(s, 1, 10, 0, 1, test_job(&slow), &running, &event_fd));
 	pthread_mutex_lock(&rec.mu);
 	while (!started)
 		pthread_cond_wait(&gate, &rec.mu);
 	pthread_mutex_unlock(&rec.mu);
-	assert(!npu_sched_submit(s, 1, 10, 0, 1, record_job, record_cleanup, &fast, &queued, NULL));
-	assert(!npu_sched_submit(s, 1, 11, 0, 1, record_job, record_cleanup, &fast, &peer, NULL));
+	assert(!npu_sched_submit(s, 1, 10, 0, 1, test_job(&fast), &queued, NULL));
+	assert(!npu_sched_submit(s, 1, 11, 0, 1, test_job(&fast), &peer, NULL));
 	assert(npu_sched_used(s) == 4);
 	npu_sched_detach_session(s, 1, 10);
 	assert(npu_sched_used(s) == 3);
 	assert(npu_sched_wait(s, 1, 10, done, 0, NULL, NULL) == -1);
 	assert(npu_sched_wait(s, 1, 10, running, 0, NULL, NULL) == -1);
 	assert(npu_sched_wait(s, 1, 10, queued, 0, NULL, NULL) == -1);
-	assert(!npu_sched_submit(s, 2, 12, 0, 1, record_job, record_cleanup, &fast, &extra, NULL));
+	assert(!npu_sched_submit(s, 2, 12, 0, 1, test_job(&fast), &extra, NULL));
 	pthread_mutex_lock(&rec.mu);
 	release = 1;
 	pthread_cond_broadcast(&gate);
@@ -397,7 +366,6 @@ int main(void)
 	test_abi_and_hash();
 	test_open_opts();
 	test_dma_bounds();
-	test_quantization();
 	test_priority_and_fifo();
 	test_detach_and_timeout();
 	test_parallel_models();

@@ -11,7 +11,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#include "npud_internal.h"
+#include "mvpud_internal.h"
 
 typedef int32_t  cl_int;
 typedef uint32_t cl_uint;
@@ -91,11 +91,9 @@ static struct cl_api g_cl;
 
 static int discover_mvpu(void)
 {
-	if (!g_cfg.enable_mvpu)
-		return NPU_ERR_BACKEND;
 	void *so = dlopen(g_cfg.mvpu_lib, RTLD_NOW | RTLD_LOCAL);
 	if (!so) {
-		fprintf(stderr, "npud: dlopen %s failed: %s\n", g_cfg.mvpu_lib, dlerror());
+		fprintf(stderr, "mvpud: dlopen %s failed: %s\n", g_cfg.mvpu_lib, dlerror());
 		return NPU_ERR_BACKEND;
 	}
 #define LOAD_CL(name) g_cl.name = must_sym(so, "cl" #name)
@@ -143,7 +141,7 @@ static int discover_mvpu(void)
 	cl_device_id dev = NULL;
 	if (g_cl.GetPlatformIDs(1, &plat, &np) != CL_OK || !np ||
 	    g_cl.GetDeviceIDs(plat, CL_DEV_TYPE_ALL, 1, &dev, &nd) != CL_OK || !nd) {
-		fprintf(stderr, "npud: MVPU OpenCL discovery failed\n");
+		fprintf(stderr, "mvpud: MVPU OpenCL discovery failed\n");
 		return NPU_ERR_BACKEND;
 	}
 	static const uint8_t build[] = {
@@ -194,64 +192,65 @@ static int ensure_mvpu_loaded(void)
 	cl_int err = 0;
 	cl_context ctx = g_cl.CreateContext(NULL, 1, &dev, NULL, NULL, &err);
 	if (err != CL_OK || !ctx) {
-		fprintf(stderr, "npud: MVPU clCreateContext failed (%d)\n", err);
+		fprintf(stderr, "mvpud: MVPU clCreateContext failed (%d)\n", err);
 		return NPU_ERR_BACKEND;
 	}
 	cl_command_queue q = g_cl.CreateCommandQueue(ctx, dev, 0, &err);
 	if (err != CL_OK || !q) {
-		fprintf(stderr, "npud: MVPU clCreateCommandQueue failed (%d)\n", err);
+		fprintf(stderr, "mvpud: MVPU clCreateCommandQueue failed (%d)\n", err);
 		g_cl.ReleaseContext(ctx);
 		return NPU_ERR_BACKEND;
 	}
 	g_cl.ctx = ctx;
 	g_cl.q = q;
-	fprintf(stderr, "npud: loaded %s (MVPU OpenCL 1.2)\n", g_cfg.mvpu_lib);
+	fprintf(stderr, "mvpud: loaded %s (MVPU OpenCL 1.2)\n", g_cfg.mvpu_lib);
 	return NPU_OK;
 }
 
-void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
-			  int *fds, size_t nfds)
-{
-	struct npu_resp resp;
-	struct session_entry *s = NULL;
-	if (!g_cfg.enable_mvpu) {
-		init_resp(&resp, NPU_ERR_BACKEND);
-		goto reply;
-	}
-	if (nfds != 1) {
-		init_resp(&resp, NPU_ERR_FDS);
-		goto reply;
-	}
-	if (!req->alloc_bytes || req->alloc_bytes > NPU_CL_MAX_SRC ||
-	    !memchr(req->model_id, '\0', sizeof(req->model_id)) || !req->model_id[0]) {
-		init_resp(&resp, NPU_ERR_PROTO);
-		goto reply;
-	}
-	s = alloc_session_slot(cidx);
-	if (!s) {
-		init_resp(&resp, NPU_ERR_LIMIT);
-		goto reply;
-	}
-	int mrc = ensure_mvpu_loaded();
-	if (mrc != NPU_OK) {
-		init_resp(&resp, mrc);
-		goto reply;
-	}
+/* All access, including lookup and destruction, is serialized by mvpud's
+ * device lock. Only a fully built kernel occupies a slot. */
+struct mvpu_session {
+	struct session owner;
+	cl_program program;
+	cl_kernel kernel;
+};
 
-	size_t src_len = (size_t)req->alloc_bytes;
-	char *src = map_source(fds[0], src_len);
-	if (!src) {
-		init_resp(&resp, NPU_ERR_PROTO);
-		goto reply;
+static struct mvpu_session kernels[MAX_SESSIONS];
+static uint64_t next_id = 1;
+
+/* ID zero selects a free slot for build only. */
+static struct mvpu_session *find_kernel(int cidx, uint64_t id)
+{
+	for (size_t i = 0; i < MAX_SESSIONS; i++) {
+		struct session *owner = &kernels[i].owner;
+		if (owner->id == id && (!id || owner->client_idx == cidx))
+			return &kernels[i];
 	}
+	return NULL;
+}
+
+int mvpu_build(int cidx, const char *name, int fd, size_t src_len, uint64_t *kernel_id)
+{
+	if (!src_len || src_len > NPU_CL_MAX_SRC ||
+	    !memchr(name, '\0', NPU_MAX_NAME) || !name[0])
+		return NPU_ERR_PROTO;
+	struct mvpu_session *s = find_kernel(cidx, 0);
+	if (!s)
+		return NPU_ERR_LIMIT;
+	int mrc = ensure_mvpu_loaded();
+	if (mrc != NPU_OK)
+		return mrc;
+
+	char *src = map_source(fd, src_len);
+	if (!src)
+		return NPU_ERR_PROTO;
 	const char *csrc = src;
 	cl_int err = 0;
 	cl_program prog = g_cl.CreateProgramWithSource(g_cl.ctx, 1, &csrc, &src_len, &err);
 	munmap(src, src_len + 1);
 	if (err != CL_OK || !prog) {
-		fprintf(stderr, "npud: clCreateProgramWithSource failed (%d)\n", err);
-		init_resp(&resp, NPU_ERR_BACKEND);
-		goto reply;
+		fprintf(stderr, "mvpud: clCreateProgramWithSource failed (%d)\n", err);
+		return NPU_ERR_BACKEND;
 	}
 	err = g_cl.BuildProgram(prog, 1, &g_cl.dev, "", NULL, NULL);
 	if (err != CL_OK) {
@@ -261,35 +260,25 @@ void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
 			char *log = calloc(1, log_sz + 1);
 			if (log) {
 				g_cl.GetProgramBuildInfo(prog, g_cl.dev, CL_PROG_BUILD_LOG, log_sz, log, NULL);
-				fprintf(stderr, "npud: MVPU build log:\n%s\n", log);
+				fprintf(stderr, "mvpud: MVPU build log:\n%s\n", log);
 				free(log);
 			}
 		}
 		g_cl.ReleaseProgram(prog);
-		init_resp(&resp, NPU_ERR_BACKEND);
-		goto reply;
+		return NPU_ERR_BACKEND;
 	}
-	cl_kernel kern = g_cl.CreateKernel(prog, req->model_id, &err);
+	cl_kernel kern = g_cl.CreateKernel(prog, name, &err);
 	if (err != CL_OK || !kern) {
-		fprintf(stderr, "npud: clCreateKernel('%s') failed (%d)\n", req->model_id, err);
+		fprintf(stderr, "mvpud: clCreateKernel('%s') failed (%d)\n", name, err);
 		g_cl.ReleaseProgram(prog);
-		init_resp(&resp, NPU_ERR_BACKEND);
-		goto reply;
+		return NPU_ERR_BACKEND;
 	}
 
-	s->is_cl = true;
-	s->cl_prog = prog;
-	s->cl_kern = kern;
-	init_resp(&resp, NPU_OK);
-	resp.info.session_id = s->id;
-	resp.info.num_inputs = resp.info.num_outputs = 0;
-
-reply:
-	if (s && resp.status != NPU_OK)
-		free_session_slot(s);
-	for (size_t i = 0; i < nfds; i++)
-		close(fds[i]);
-	send_resp(cfd, req->type, &resp, NULL, 0);
+	*s = (struct mvpu_session) {
+		.owner = { cidx, next_id++ }, .program = prog, .kernel = kern,
+	};
+	*kernel_id = s->owner.id;
+	return NPU_OK;
 }
 
 static cl_int launch_kernel(cl_kernel kern, uint32_t dim, const size_t *gsz,
@@ -321,46 +310,34 @@ static cl_int launch_kernel(cl_kernel kern, uint32_t dim, const size_t *gsz,
 	return err;
 }
 
-void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
-			int *fds, size_t nfds, uint64_t queue_us)
+int mvpu_run(void *arg, struct npu_profile *profile)
 {
-	struct npu_resp resp;
-	struct session_entry *s = find_session(cidx, req->session_id);
-	if (!s || !s->is_cl || !s->cl_kern) {
-		init_resp(&resp, NPU_ERR_INVALID_SESSION);
-		goto reply;
-	}
-	uint32_t repeat = req->cl.repeat;
-	if (!repeat || repeat > 255) {
-		init_resp(&resp, NPU_ERR_PROTO);
-		goto reply;
-	}
-	if (repeat > 1 && !has_batch()) {
-		init_resp(&resp, NPU_ERR_UNSUPPORTED);
-		goto reply;
-	}
-	struct npu_profile profile = {
-		.queue_us = queue_us,
-		.flags = NPU_PROFILE_QUEUE | NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER,
-	};
-	uint32_t dim = req->flags;
-	uint32_t nbuf = req->num_inputs;
-	uint32_t nsc = req->num_outputs;
-	if (nfds != nbuf) {
-		init_resp(&resp, NPU_ERR_FDS);
-		goto reply;
-	}
-	if (dim < 1 || dim > 3 || nbuf > NPU_MAX_IO || nsc > NPU_CL_MAX_SCALARS) {
-		init_resp(&resp, NPU_ERR_PROTO);
-		goto reply;
-	}
+	struct mvpu_job *job = arg;
+	const struct npu_cl_launch *launch = job->launch;
+	int *fds = job->fds;
+	size_t nfds = job->nfds;
+	int status;
+	struct mvpu_session *s = find_kernel(job->owner.client_idx, job->owner.id);
+	if (!job->owner.id || !s)
+		return NPU_ERR_INVALID_SESSION;
+	uint32_t repeat = launch->repeat;
+	if (!repeat || repeat > 255)
+		return NPU_ERR_PROTO;
+	if (repeat > 1 && !has_batch())
+		return NPU_ERR_UNSUPPORTED;
+	profile->flags |= NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER;
+	uint32_t dim = job->work_dim;
+	uint32_t nbuf = job->num_buffers;
+	uint32_t nsc = job->num_scalars;
+	if (nfds != nbuf)
+		return NPU_ERR_FDS;
+	if (dim < 1 || dim > 3 || nbuf > NPU_MAX_IO || nsc > NPU_CL_MAX_SCALARS)
+		return NPU_ERR_PROTO;
 	size_t gsz[3] = { 1, 1, 1 };
 	for (uint32_t i = 0; i < dim; i++) {
-		if (!req->cl.gsz[i]) {
-			init_resp(&resp, NPU_ERR_PROTO);
-			goto reply;
-		}
-		gsz[i] = req->cl.gsz[i];
+		if (!launch->gsz[i])
+			return NPU_ERR_PROTO;
+		gsz[i] = launch->gsz[i];
 	}
 
 	cl_mem mems[NPU_MAX_IO] = {0};
@@ -369,20 +346,20 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 	uint32_t imported = 0;
 	size_t sizes[NPU_MAX_IO] = {0};
 	uint32_t modes[NPU_MAX_IO] = {0};
-	cl_kernel kern = s->cl_kern;
+	cl_kernel kern = s->kernel;
 	cl_int err = 0;
 
 	for (uint32_t i = 0; i < nbuf; i++) {
-		modes[i] = (req->cl.buf_modes >> (2 * i)) & 3u;
+		modes[i] = (launch->buf_modes >> (2 * i)) & 3u;
 		if (!modes[i]) {
-			init_resp(&resp, NPU_ERR_PROTO);
+			status = NPU_ERR_PROTO;
 			goto cleanup;
 		}
 		off_t sz = lseek(fds[i], 0, SEEK_END);
-		uint64_t offset = req->cl.ranges[i].offset, bytes = req->cl.ranges[i].bytes;
+		uint64_t offset = launch->ranges[i].offset, bytes = launch->ranges[i].bytes;
 		if (sz <= 0 || !bytes || bytes > NPU_MAX_TENSOR_BYTES ||
 		    offset > (uint64_t)sz || bytes > (uint64_t)sz - offset) {
-			init_resp(&resp, NPU_ERR_SIZE);
+			status = NPU_ERR_SIZE;
 			goto cleanup;
 		}
 		sizes[i] = bytes;
@@ -404,15 +381,15 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 			void *p = mmap(NULL, deltas[i] + bytes, PROT_READ | PROT_WRITE,
 				       MAP_SHARED, fds[i], (off_t)(offset - deltas[i]));
 			if (p == MAP_FAILED) {
-				init_resp(&resp, NPU_ERR_IO);
+				status = NPU_ERR_IO;
 				goto cleanup;
 			}
 			mapped[i] = p;
 			mems[i] = g_cl.CreateBuffer(g_cl.ctx, flags, sizes[i], NULL, &err);
 		}
 		if (err != CL_OK || !mems[i]) {
-			fprintf(stderr, "npud: clCreateBuffer[%u] failed (%d)\n", i, err);
-			init_resp(&resp, NPU_ERR_BACKEND);
+			fprintf(stderr, "mvpud: clCreateBuffer[%u] failed (%d)\n", i, err);
+			status = NPU_ERR_BACKEND;
 			goto cleanup;
 		}
 		if (mapped[i] && (modes[i] & NPU_CL_BUF_READ)) {
@@ -421,32 +398,32 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 			err = g_cl.EnqueueWriteBuffer(g_cl.q, mems[i], CL_BOOL_TRUE, 0, sizes[i],
 						      mapped[i] + deltas[i], 0, NULL, NULL);
 			sync_buf(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-			profile.transfer_us += now_us() - start;
+			profile->transfer_us += now_us() - start;
 			if (err != CL_OK) {
-				fprintf(stderr, "npud: clEnqueueWriteBuffer[%u] failed (%d)\n", i, err);
-				init_resp(&resp, NPU_ERR_BACKEND);
+				fprintf(stderr, "mvpud: clEnqueueWriteBuffer[%u] failed (%d)\n", i, err);
+				status = NPU_ERR_BACKEND;
 				goto cleanup;
 			}
 		}
 		err = g_cl.SetKernelArg(kern, i, sizeof(cl_mem), &mems[i]);
 		if (err != CL_OK) {
-			init_resp(&resp, NPU_ERR_BACKEND);
+			status = NPU_ERR_BACKEND;
 			goto cleanup;
 		}
 	}
 	for (uint32_t i = 0; i < nsc; i++) {
-		uint32_t val = req->cl.scalars[i];
+		uint32_t val = launch->scalars[i];
 		err = g_cl.SetKernelArg(kern, nbuf + i, sizeof(val), &val);
 		if (err != CL_OK) {
-			init_resp(&resp, NPU_ERR_BACKEND);
+			status = NPU_ERR_BACKEND;
 			goto cleanup;
 		}
 	}
 
-	err = launch_kernel(kern, dim, gsz, repeat, &profile);
+	err = launch_kernel(kern, dim, gsz, repeat, profile);
 	if (err != CL_OK) {
-		fprintf(stderr, "npud: MVPU kernel launch failed (%d)\n", err);
-		init_resp(&resp, NPU_ERR_BACKEND);
+		fprintf(stderr, "mvpud: MVPU kernel launch failed (%d)\n", err);
+		status = NPU_ERR_BACKEND;
 		goto cleanup;
 	}
 
@@ -458,17 +435,16 @@ void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
 		err = g_cl.EnqueueReadBuffer(g_cl.q, mems[i], CL_BOOL_TRUE, 0, sizes[i],
 					     mapped[i] + deltas[i], 0, NULL, NULL);
 		sync_buf(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-		profile.transfer_us += now_us() - start;
+		profile->transfer_us += now_us() - start;
 		if (err != CL_OK) {
-			fprintf(stderr, "npud: clEnqueueReadBuffer[%u] failed (%d)\n", i, err);
-			init_resp(&resp, NPU_ERR_BACKEND);
+			fprintf(stderr, "mvpud: clEnqueueReadBuffer[%u] failed (%d)\n", i, err);
+			status = NPU_ERR_BACKEND;
 			goto cleanup;
 		}
 	}
-	init_resp(&resp, NPU_OK);
+	status = NPU_OK;
 	if (nbuf && nbuf == imported)
-		profile.flags |= NPU_PROFILE_DIRECT;
-	resp.profile = profile;
+		profile->flags |= NPU_PROFILE_DIRECT;
 
 cleanup:
 	for (uint32_t i = 0; i < nbuf; i++) {
@@ -477,22 +453,37 @@ cleanup:
 		if (mapped[i])
 			munmap(mapped[i], sizes[i] + deltas[i]);
 	}
-reply:
-	for (size_t i = 0; i < nfds; i++)
-		close(fds[i]);
-	send_resp(cfd, req->type, &resp, NULL, 0);
+	return status;
 }
 
-void mvpu_release_session(struct session_entry *s)
+static void release_kernel(struct mvpu_session *s)
 {
-	if (s->cl_kern && g_cl.ReleaseKernel)
-		g_cl.ReleaseKernel(s->cl_kern);
-	if (s->cl_prog && g_cl.ReleaseProgram)
-		g_cl.ReleaseProgram(s->cl_prog);
+	g_cl.ReleaseKernel(s->kernel);
+	g_cl.ReleaseProgram(s->program);
+	*s = (struct mvpu_session){0};
+}
+
+int mvpu_close_kernel(int cidx, uint64_t id)
+{
+	struct mvpu_session *s = find_kernel(cidx, id);
+	if (!id || !s)
+		return NPU_ERR_INVALID_SESSION;
+	release_kernel(s);
+	return NPU_OK;
+}
+
+void mvpu_close_client(int cidx)
+{
+	for (size_t i = 0; i < MAX_SESSIONS; i++)
+		if (kernels[i].owner.id && kernels[i].owner.client_idx == cidx)
+			release_kernel(&kernels[i]);
 }
 
 void mvpu_release_all(void)
 {
+	for (size_t i = 0; i < MAX_SESSIONS; i++)
+		if (kernels[i].owner.id)
+			release_kernel(&kernels[i]);
 	if (g_cl.q) {
 		g_cl.ReleaseCommandQueue(g_cl.q);
 		g_cl.q = NULL;
@@ -500,6 +491,6 @@ void mvpu_release_all(void)
 	if (g_cl.ctx) {
 		g_cl.ReleaseContext(g_cl.ctx);
 		g_cl.ctx = NULL;
-		fprintf(stderr, "npud: released MVPU OpenCL context\n");
+		fprintf(stderr, "mvpud: released MVPU OpenCL context\n");
 	}
 }

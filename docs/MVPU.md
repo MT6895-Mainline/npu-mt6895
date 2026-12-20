@@ -1,14 +1,15 @@
 # MVPU OpenCL 1.2 & Batch
 
-Programmable vision DSP backend backed by `libmvpu_runtime.so` and `libmvpu_clc_cl_compiler.so` (non-secure path). Disable at daemon start via `--disable-mvpu` (or `NPU_ENABLE_MVPU=0` in `run-npud`).
+Programmable vision DSP backend backed by `libmvpu_runtime.so` and `libmvpu_clc_cl_compiler.so` (non-secure path). The optional `mvpud` daemon owns the MVPU device and its kernel handles. It can execute concurrently with DLA and Graph inference on MDLA. A kernel launch is synchronous. To overlap devices from one thread, submit inference with `npu_submit`, call `npu_cl_run` with independent buffers, then collect the inference with `npu_wait`. The two devices have independent completion order. Finish any producer before a consumer reads its output.
 
 ## API
 
 ```c
-npu_session *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *source);
+npu_cl_kernel *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *source);
 
-int npu_cl_run(npu_session *sess, const struct npu_cl_launch_desc *desc,
+int npu_cl_run(npu_cl_kernel *kernel, const struct npu_cl_launch_desc *desc,
                struct npu_profile *profile);
+void npu_cl_release(npu_cl_kernel *kernel);
 ```
 
 ## Limits & Argument Rules
@@ -44,7 +45,7 @@ const char *src =
     "}\n";
 
 /* fd holds 1024 initialized int32 values. End CPU access before launch. */
-npu_session *cl = npu_cl_build(ctx, "inc", src);
+npu_cl_kernel *cl = npu_cl_build(ctx, "inc", src);
 if (!cl)
     return npu_last_error(ctx);
 
@@ -58,7 +59,7 @@ struct npu_cl_launch_desc desc = {
 };
 struct npu_profile profile;
 int rc = npu_cl_run(cl, &desc, &profile);
-npu_close(cl);
+npu_cl_release(cl);
 return rc;
 ```
 

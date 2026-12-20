@@ -8,7 +8,7 @@ On-demand Linux daemon and C client library for the MediaTek MT6895 (Dimensity 8
 - [C API Reference](docs/API.md) — core API, options, capability bits, and error codes
 - [MVPU OpenCL 1.2 & Batch](docs/MVPU.md) — kernel rules, limits, batching, example
 - [Hardware EDMA](docs/EDMA.md) — `struct npu_edma_desc`, layouts and stride rules
-- [Dynamic JSON Graph](docs/GRAPH.md) — `npu_open_graph_json`, UINT8 activation requirements
+- [Dynamic JSON Graph](docs/GRAPH.md) — `npu_graph_compile_json`, UINT8 activation requirements
 
 ## Backends
 
@@ -16,11 +16,14 @@ On-demand Linux daemon and C client library for the MediaTek MT6895 (Dimensity 8
 
 | Backend | Daemon / Library | Client API | Status |
 | --- | --- | --- | --- |
-| `.dla` models | `npud` / `libneuronusdk_runtime.mtk.so.6` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (native glibc, zero-copy `fd>=0`) |
-| `.tflite` models | — | `npu_open` / `npu_open_fd` | Returns `NPU_ERR_UNSUPPORTED` (precompile with `npu-neuropilot compile`) |
-| MVPU OpenCL 1.2 | `mvpud` (optional) / stock `libmvpu_runtime.so` | `npu_cl_build` / `npu_cl_run` | Isolated bionic daemon, transparent client routing |
-| JSON dynamic graph | `npud` / `libneuronusdk_adapter.mtk.so.6` | `npu_open_graph_json` / `npu_run` / `npu_submit` | FP32 arithmetic and UINT8 activations tested (native glibc) |
+| `.dla` models | `npud` / `libneuronusdk_runtime.mtk.so.6` | `npu_dla_open` / `npu_dla_open_fd` / `npu_dla_inference` / `npu_dla_close` | Working (native glibc, zero-copy `fd>=0`) |
+| MVPU OpenCL 1.2 | `mvpud` (optional) / stock `libmvpu_runtime.so` | `npu_cl_build` / `npu_cl_run` / `npu_cl_release` | Isolated bionic daemon, transparent client routing |
+| JSON dynamic graph | `npud` / `libneuronusdk_adapter.mtk.so.6` | `npu_graph_compile_json` / `npu_graph_inference` / `npu_graph_close` | FP32 arithmetic and UINT8 activations tested (native glibc) |
 | Hardware EDMA | `npud` / `libapusys_edma.so.3` + `libapu_mdw.so.2` | `npu_edma_run` | COPY, PAD, ROTATE and Bayer conversion tested (native glibc) |
+
+Compile TFLite files to DLA with `npu-neuropilot compile` before opening them.
+
+DLA and Graph models own an `npu_inference` view for `npu_get_info`, `npu_run`, `npu_submit`, `npu_wait` and `npu_cancel`. MVPU kernels can run concurrently with inference through a separate socket on the same context. See [handle ownership](docs/API.md#models-and-inference-views). Rebuild applications for ABI 2 and deploy protocol 7 on both daemons.
 
 ## Layout
 
@@ -28,13 +31,15 @@ On-demand Linux daemon and C client library for the MediaTek MT6895 (Dimensity 8
 - The client library and both daemons share the private packets in `internal/npu_proto.h`.
 - `daemon/npud.c`: native glibc daemon CLI args, socket loop, request dispatch
 - `daemon/mvpud.c`: optional standalone bionic MVPU OpenCL daemon (`mvpu-mt6895.socket`)
-- `daemon/ipc.c`: `SOCK_SEQPACKET` + `SCM_RIGHTS`, DMA-BUF helpers and session registry
+- `daemon/ipc.c`: `SOCK_SEQPACKET` + `SCM_RIGHTS`, shared by both daemons
+- `daemon/models.c` manages inference sessions and the model registry. `daemon/inference.c` handles DMA-BUF allocation, options and metadata.
+- `daemon/job.c` runs synchronous device jobs under independent locks.
 - `daemon/scheduler.c`: two inference workers by default, per-instance serialization, priority scheduling, queued cancellation and eventfd notification
 - `daemon/backend_{neuron,graph,edma}.c`: lazy-loaded NeuroPilot 6 backends
 - `daemon/backend_mvpu.c`: stock MVPU OpenCL 1.2 + Batch backend (`mvpud`)
 - `tests/test_unit.c`: scheduler and ABI tests
-- `tests/test_rpc.py` and `tests/mock_neuron.c` exercise the host daemon and client over a real socket with a controlled Neuron test double (Linux, Python 3.8+)
-- `tests/test_npu.c` and `tests/test_backends.c` cover device inference, EDMA and Graph. Use `test-npu /run/npu-mt6895/npu.sock --backends` for EDMA and Graph only.
+- `tests/test_rpc.py` exercises the host client and both daemons over real sockets with controlled Neuron and OpenCL test doubles (Linux, Python 3.8+)
+- `tests/test_npu.c` and `tests/test_backends.c` cover device inference, concurrent MVPU, EDMA and Graph. Use `test-npu /run/npu-mt6895/npu.sock --backends` for EDMA and Graph only.
 
 Use `npu-cli caps` for per-backend functions, settings, metadata and resource limits. `npu-cli info <path>` shows the tensor fields known for the model. `npu-cli run <path> --async --zeros` prints queue, transfer and execution times and the actual FD import status.
 
@@ -58,8 +63,8 @@ make BUILD_DIR="$(mktemp -d /tmp/npu-mt6895.XXXXXXXX)" all
 ```sh
 npu-cli caps
 npu-cli info <model_path>
-npu-cli run <model_path> [--deep-fusion] [--low-latency] [--no-fp16] [--disallow-cpu] \
-    [--priority low|medium|high] [--boost 1..100] [--warmup N] [--cache-dir /tmp/npu-mt6895] \
+npu-cli run <model_path> [--low-latency] \
+    [--priority low|medium|high] [--boost 1..100] \
     [--async] --zeros | <in0.bin> ...
 ```
 
@@ -72,12 +77,12 @@ sudo npu-neuropilot            # interactive menu (enable / check / update / sta
 sudo npu-neuropilot enable     # sparse fetch neuron/6 + mdw/android13 + mt8188/nhw (~101 MiB)
 npu-neuropilot check           # check upstream scarthgap / mt8188 commits (exit 10 = update)
 sudo npu-neuropilot update     # atomic update to latest upstream commits
-npu-neuropilot compile in.tflite out.dla   # --arch=mdla3.0 --num-mdla=2 --relax-fp32 --opt-bw --l1-size-kb=2048
+sudo npu-neuropilot compile in.tflite out.dla   # --arch=mdla3.0 --num-mdla=2 --relax-fp32 --opt-bw --l1-size-kb=2048
 npu-neuropilot run out.dla -i in.bin -o out.bin -c 20 -b 100
 sudo npu-neuropilot disable    # remove /opt/mtk-neuropilot, managed nhw and /usr/local/bin wrappers
 ```
 
-Verified on Redmi K50 (`unet_bayer_fast_npu.tflite`, `1×256×256×4` FP32): compiling with `--arch=mdla3.0 --num-mdla=2 --relax-fp32 --opt-bw --l1-size-kb=2048` ran in `23.80–24.05 ms` (vs `42.99–44.17 ms` with stock `libtflite_mtk.so` `DEEP_FUSION | LOW_LATENCY`), bit-exact against unoptimized Neuron 6 (`262144/262144`, `apu-wdt=0`). It does not load stock Neuron 5 (`V212802`) `.dla` models or include `libtflite_mtk.so` / MT6895 MVPU 1.0.
+Verified on Redmi K50 (`unet_bayer_fast_npu.tflite`, `1×256×256×4` FP32): compiling with `--arch=mdla3.0 --num-mdla=2 --relax-fp32 --opt-bw --l1-size-kb=2048` ran in `23.80–24.05 ms`, bit-exact against unoptimized Neuron 6 (`262144/262144`, `apu-wdt=0`). It does not load stock Neuron 5 (`V212802`) `.dla` models or include `libtflite_mtk.so` / MT6895 MVPU 1.0.
 
 ## License
 

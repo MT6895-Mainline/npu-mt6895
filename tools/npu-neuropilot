@@ -342,7 +342,7 @@ def main():
     if args.cmd == "compile":
         return exec_tool("ncc-tflite", ["--arch=mdla3.0", f"--num-mdla={args.num_mdla}",
                                         f"--l1-size-kb={args.l1_size_kb}", "--relax-fp32",
-                                        "--opt-bw", *args.extra, args.input, "-o", args.output])
+                                        "--opt-bw", *args.extra, args.input, "-d", args.output])
     if args.cmd == "run":
         return exec_tool("neuronrt", ["-m", "hw", "-a", args.model, *args.extra])
     p.print_help()

@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: MIT
 /*
- * Neuron Runtime V2 (.dla) backend via libneuron_runtime.5.so.
+ * Neuron Runtime V2 (.dla) backend via libneuronusdk_runtime.mtk.so.6.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <inttypes.h>
 #include <linux/dma-buf.h>
 #include <stdatomic.h>
@@ -62,14 +67,13 @@ struct nr_api {
 };
 
 static struct nr_api g_nr;
-/*
- * Direct DMA-BUF mode for NeuronRuntimeV2_run():
- *  -1 = untested
- *   2 = fd >= 0 with buffer = NULL (zero mmap, zero CPU sync in npud)
- *   1 = fd >= 0 with mmap buffer (no CPU sync in npud)
- *   0 = fd = -1 with mmap buffer + CPU DMA_BUF_IOCTL_SYNC fallback
- */
 
+struct dla_instance {
+	struct model_instance base;
+	int fd;
+	void *runtime;
+	enum dla_mode { DLA_UNTESTED, DLA_DIRECT_FD, DLA_MAPPED_FD, DLA_CPU } mode;
+};
 
 static int ensure_neuron_loaded(void)
 {
@@ -120,7 +124,7 @@ struct npu_backend_caps neuron_caps(void)
 	caps.flags = INFERENCE_FEATURES | NPU_CAP_NEURON | NPU_CAP_OPEN_FD;
 	if (!g_cfg.force_copy)
 		caps.flags |= NPU_CAP_DMABUF_DIRECT;
-	caps.options = INFERENCE_OPTIONS | NPU_OPT_DISALLOW_CPU;
+	caps.options = INFERENCE_OPTIONS;
 	if (g_nr.set_qos)
 		caps.options |= NPU_OPT_BOOST_HINT | NPU_OPT_LOW_LATENCY;
 	if (g_nr.input_padded_size || g_nr.output_padded_size)
@@ -136,7 +140,7 @@ struct npu_backend_caps neuron_caps(void)
 static void apply_neuron_qos(void *rt, const struct npu_open_opts *opts,
 			     struct npu_option_status *status)
 {
-	if (!opts || !g_nr.set_qos)
+	if (!g_nr.set_qos || !(status->requested & (NPU_OPT_PRIORITY | NPU_OPT_LOW_LATENCY | NPU_OPT_BOOST_HINT)))
 		return;
 	struct nr_qos_options qos = {0};
 	qos.preference = (opts->flags & NPU_OPT_LOW_LATENCY) ? 2u : 0u;
@@ -179,17 +183,21 @@ static void fill_nr_tensor_meta(void *rt, size_t idx, bool is_input,
 	desc->flags |= NPU_TENSOR_PADDED_SHAPE;
 }
 
-int neuron_load_model(struct model_entry *m, const struct npu_open_opts *opts)
+static int load_dla(struct dla_instance *dla, const struct npu_open_opts *opts)
 {
-	atomic_init(&m->dmabuf_mode, g_cfg.force_copy ? 0 : -1);
+	struct model_instance *m = &dla->base;
+	char path[64];
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", dla->fd);
+	dla->mode = g_cfg.force_copy ? DLA_CPU : DLA_UNTESTED;
+	atomic_init(&m->dmabuf_mode, g_cfg.force_copy ? NPU_DMABUF_COPY : NPU_DMABUF_UNKNOWN);
 	int status = begin_options(&m->options, opts, neuron_caps());
 	if (status)
 		return status;
 
 	void *rt = NULL;
-	int rc = g_nr.create(m->path, 1, &rt, 2);
+	int rc = g_nr.create(path, 1, &rt, 2);
 	if (rc != 0 || !rt) {
-		fprintf(stderr, "npud: NeuronRuntimeV2_create(%s) failed (%d)\n", m->path, rc);
+		fprintf(stderr, "npud: NeuronRuntimeV2_create(%s) failed (%d)\n", path, rc);
 		return NPU_ERR_BACKEND;
 	}
 	apply_neuron_qos(rt, opts, &m->options);
@@ -202,14 +210,14 @@ int neuron_load_model(struct model_entry *m, const struct npu_open_opts *opts)
 	size_t ni = 0, no = 0;
 	if (g_nr.get_inputs(rt, &ni) != 0 || g_nr.get_outputs(rt, &no) != 0 ||
 	    !ni || !no || ni > NPU_MAX_IO || no > NPU_MAX_IO) {
-		fprintf(stderr, "npud: invalid I/O counts for %s (%zu/%zu)\n", m->id, ni, no);
+		fprintf(stderr, "npud: invalid I/O counts for %s (%zu/%zu)\n", path, ni, no);
 		g_nr.release(rt);
 		return NPU_ERR_BACKEND;
 	}
 	for (size_t i = 0; i < ni; i++) {
 		size_t sz = 0;
 		if (g_nr.input_size(rt, i, &sz) != 0 || !sz || sz > NPU_MAX_TENSOR_BYTES) {
-			fprintf(stderr, "npud: invalid input[%zu] size for %s\n", i, m->id);
+			fprintf(stderr, "npud: invalid input[%zu] size for %s\n", i, path);
 			g_nr.release(rt);
 			return NPU_ERR_BACKEND;
 		}
@@ -224,7 +232,7 @@ int neuron_load_model(struct model_entry *m, const struct npu_open_opts *opts)
 	for (size_t i = 0; i < no; i++) {
 		size_t sz = 0;
 		if (g_nr.output_size(rt, i, &sz) != 0 || !sz || sz > NPU_MAX_TENSOR_BYTES) {
-			fprintf(stderr, "npud: invalid output[%zu] size for %s\n", i, m->id);
+			fprintf(stderr, "npud: invalid output[%zu] size for %s\n", i, path);
 			g_nr.release(rt);
 			return NPU_ERR_BACKEND;
 		}
@@ -239,13 +247,13 @@ int neuron_load_model(struct model_entry *m, const struct npu_open_opts *opts)
 
 	m->num_inputs = (uint32_t)ni;
 	m->num_outputs = (uint32_t)no;
-	m->rt = rt;
+	dla->runtime = rt;
 	fprintf(stderr, "npud: loaded model '%s' (%u in, %u out)\n",
-		m->id, m->num_inputs, m->num_outputs);
+		path, m->num_inputs, m->num_outputs);
 	return NPU_OK;
 }
 
-static void bind_mapped_ptrs(const struct model_entry *m, void **mapped,
+static void bind_mapped_ptrs(const struct model_instance *m, void **mapped,
 			     struct nr_tensor *in_t, struct nr_tensor *out_t)
 {
 	for (uint32_t i = 0; i < m->num_inputs; i++)
@@ -262,10 +270,12 @@ static int timed_run(void *rt, struct nr_request req, struct npu_profile *profil
 	return rc;
 }
 
-int neuron_run_model(struct model_entry *m, const int *fds, size_t nfds,
-		     void **mapped, size_t *map_len, int *status_out,
-		     struct npu_profile *profile)
+static int run_dla(struct model_instance *m, const int *fds, size_t nfds,
+		   struct npu_profile *profile)
 {
+	struct dla_instance *dla = (struct dla_instance *)m;
+	void *mapped[NPU_MAX_IO * 2] = {0};
+	size_t map_len[NPU_MAX_IO * 2] = {0};
 	struct nr_tensor in_t[NPU_MAX_IO] = {0};
 	struct nr_tensor out_t[NPU_MAX_IO] = {0};
 
@@ -279,32 +289,30 @@ int neuron_run_model(struct model_entry *m, const int *fds, size_t nfds,
 	}
 
 	int rc = -1;
-	*status_out = NPU_OK;
 	profile->flags |= NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER;
 
 	/* The scheduler serializes runs per instance. INFO may read in parallel. */
-	int mode = atomic_load(&m->dmabuf_mode);
-	int used = mode;
+	enum dla_mode mode = dla->mode, used = mode;
 	struct nr_request nreq = { in_t, out_t };
-	if (mode == -1 || mode == 2) {
-		used = 2;
-		rc = timed_run(m->rt, nreq, profile);
+	if (mode == DLA_UNTESTED || mode == DLA_DIRECT_FD) {
+		used = DLA_DIRECT_FD;
+		rc = timed_run(dla->runtime, nreq, profile);
 	}
 
-	if (rc != 0 && mode != 2) {
+	if (rc != 0 && mode != DLA_DIRECT_FD) {
 		if (map_dmabuf_tensors(m, fds, nfds, mapped, map_len) != 0) {
-			*status_out = NPU_ERR_IO;
-			return -1;
+			unmap_dmabuf_tensors(nfds, mapped, map_len);
+			return NPU_ERR_IO;
 		}
 		bind_mapped_ptrs(m, mapped, in_t, out_t);
-		if (mode != 0) {
-			used = 1;
-			rc = timed_run(m->rt, nreq, profile);
+		if (mode != DLA_CPU) {
+			used = DLA_MAPPED_FD;
+			rc = timed_run(dla->runtime, nreq, profile);
 		}
 	}
 
-	if (rc != 0 && (mode == -1 || mode == 0)) {
-		used = 0;
+	if (rc != 0 && (mode == DLA_UNTESTED || mode == DLA_CPU)) {
+		used = DLA_CPU;
 		uint64_t start = now_us();
 		for (uint32_t i = 0; i < m->num_inputs; i++) {
 			in_t[i].fd = -1;
@@ -315,7 +323,7 @@ int neuron_run_model(struct model_entry *m, const int *fds, size_t nfds,
 			sync_buf(fds[m->num_inputs + i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
 		}
 		profile->transfer_us += now_us() - start;
-		rc = timed_run(m->rt, nreq, profile);
+		rc = timed_run(dla->runtime, nreq, profile);
 		start = now_us();
 		for (uint32_t i = 0; i < m->num_inputs; i++)
 			sync_buf(fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
@@ -323,21 +331,151 @@ int neuron_run_model(struct model_entry *m, const int *fds, size_t nfds,
 			sync_buf(fds[m->num_inputs + i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 		profile->transfer_us += now_us() - start;
 	}
-	if (rc == 0 && used > 0)
+	if (rc == 0 && used != DLA_CPU)
 		profile->flags |= NPU_PROFILE_DIRECT;
-	if (rc == 0 && mode == -1) {
-		atomic_store(&m->dmabuf_mode, used);
+	if (rc == 0 && mode == DLA_UNTESTED) {
+		dla->mode = used;
+		atomic_store(&m->dmabuf_mode, used == DLA_CPU ? NPU_DMABUF_COPY : NPU_DMABUF_DIRECT);
 		fprintf(stderr, "npud: NeuronRuntimeV2 DMA-BUF path: %s\n",
-			used == 2 ? "direct fd" : used == 1 ? "mapped fd" : "CPU mapping");
+			used == DLA_DIRECT_FD ? "direct fd" :
+			used == DLA_MAPPED_FD ? "mapped fd" : "CPU mapping");
 	}
-	return rc;
+	unmap_dmabuf_tensors(nfds, mapped, map_len);
+	return rc ? NPU_ERR_BACKEND : NPU_OK;
 }
 
-void neuron_release_model(struct model_entry *m)
+static void destroy_dla(struct model_instance *m)
 {
-	if (m->rt && g_nr.release) {
-		g_nr.release(m->rt);
-		m->rt = NULL;
-		fprintf(stderr, "npud: released model '%s'\n", m->id);
+	struct dla_instance *dla = (struct dla_instance *)m;
+	if (dla->runtime)
+		g_nr.release(dla->runtime);
+	if (dla->fd >= 0)
+		close(dla->fd);
+	free(dla);
+}
+
+static const struct model_ops dla_ops = {
+	.backend = NPU_BACKEND_DLA,
+	.run = run_dla,
+	.destroy = destroy_dla,
+};
+
+/* On a cold open, read directly into the snapshot pages and hash the
+ * same bytes. Only speculative cache lookups need the scratch buffer. */
+static int read_model(int fd, off_t size, uint8_t *dst, uint64_t *hash)
+{
+	uint8_t buf[65536];
+	if (hash)
+		*hash = npu_hash_init();
+	for (off_t off = 0; off < size;) {
+		size_t chunk = (size_t)(size - off);
+		if (chunk > sizeof(buf))
+			chunk = sizeof(buf);
+		uint8_t *p = dst ? dst + off : buf;
+		ssize_t n = pread(fd, p, chunk, off);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0)
+			return NPU_ERR_IO;
+		if (hash)
+			*hash = npu_hash_update(*hash, p, (size_t)n);
+		off += n;
 	}
+	return NPU_OK;
+}
+
+static int snapshot_model(int fd, off_t size, uint64_t *hash)
+{
+	int copy = memfd_create("model.dla", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (copy < 0)
+		return -1;
+	if (ftruncate(copy, size))
+		goto fail;
+	void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, copy, 0);
+	if (data == MAP_FAILED)
+		goto fail;
+	int rc = read_model(fd, size, data, hash);
+	munmap(data, size);
+	if (rc || fcntl(copy, F_ADD_SEALS, NPU_IMMUTABLE_SEALS | F_SEAL_SEAL))
+		goto fail;
+	return copy;
+fail:
+	close(copy);
+	return -1;
+}
+
+int dla_open(struct inference_session *s, int fd, const struct npu_open_opts *opts)
+{
+	/* Query seals before size. FUTURE_WRITE still allows changes through
+	 * existing mappings. Never change the offset shared with the caller. */
+	int seals = fcntl(fd, F_GET_SEALS);
+	struct stat st;
+	uint8_t hdr[8];
+	if (fstat(fd, &st) || st.st_size <= (off_t)sizeof(hdr) ||
+	    (uint64_t)st.st_size > NPU_MAX_MODEL_BYTES)
+		return NPU_ERR_SIZE;
+	if (pread(fd, hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr))
+		return NPU_ERR_IO;
+	if (!memcmp(hdr + 4, "TFL3", 4))
+		return NPU_ERR_UNSUPPORTED;
+
+	struct model_key key = { .bytes = st.st_size, .opts = *opts };
+	bool immutable = S_ISREG(st.st_mode) && seals >= 0 &&
+			 (seals & NPU_IMMUTABLE_SEALS) == NPU_IMMUTABLE_SEALS;
+	if (immutable) {
+		key.device = st.st_dev;
+		key.inode = st.st_ino;
+	}
+	enum file_match match = probe_file_model(s, &dla_ops, &key);
+	if (match == FILE_SHARED)
+		return NPU_OK;
+	bool cache = !(opts->flags & NPU_OPT_NO_CACHE);
+	int snapshot = -1;
+	if (!immutable && match == FILE_MISS) {
+		snapshot = snapshot_model(fd, st.st_size, cache ? &key.hash : NULL);
+		if (snapshot < 0)
+			return NPU_ERR_IO;
+	} else if (cache) {
+		void *data = immutable ? mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+		if (data != MAP_FAILED) {
+			key.hash = npu_hash_bytes(data, st.st_size);
+			munmap(data, st.st_size);
+		} else if (read_model(fd, st.st_size, NULL, &key.hash)) {
+			return NPU_ERR_IO;
+		}
+	}
+	struct model_slot *slot;
+	int rc = reserve_model(s, &dla_ops, &key, &slot);
+	if (rc || !slot) {
+		if (snapshot >= 0)
+			close(snapshot);
+		return rc;
+	}
+	struct dla_instance *dla = calloc(1, sizeof(*dla));
+	if (!dla) {
+		if (snapshot >= 0)
+			close(snapshot);
+		publish_model(s, slot, NULL);
+		return NPU_ERR_NOMEM;
+	}
+	if (immutable) {
+		dla->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+	} else if (snapshot >= 0) {
+		dla->fd = snapshot;
+	} else {
+		/* A size candidate missed. The writable source may have changed
+		 * since the speculative lookup. Only publish a matching snapshot. */
+		uint64_t actual;
+		dla->fd = snapshot_model(fd, st.st_size, &actual);
+		if (dla->fd >= 0 && actual != key.hash)
+			rc = NPU_ERR_IO;
+	}
+	if (dla->fd < 0)
+		rc = NPU_ERR_IO;
+	if (!rc)
+		rc = load_dla(dla, opts);
+	publish_model(s, slot, rc ? NULL : &dla->base);
+	if (rc)
+		destroy_dla(&dla->base);
+	return rc;
 }

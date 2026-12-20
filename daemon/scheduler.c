@@ -30,11 +30,9 @@ struct job_slot {
 	uint64_t           owner_session;
 	uint64_t           id;
 	uint64_t           seq;
-	size_t             model_idx;
+	size_t             resource;
 	int                priority;
-	npu_job_fn         fn;
-	npu_job_cleanup_fn cleanup;
-	void              *arg;
+	struct npu_job     job;
 	int                status;
 	uint64_t           queued_at;
 	uint64_t           started_at;
@@ -46,7 +44,7 @@ struct npu_scheduler {
 	pthread_mutex_t  mu;
 	pthread_cond_t   cv_work;
 	pthread_cond_t   cv_done;
-	bool             model_busy[MAX_MODEL_INSTANCES];
+	bool             busy[NPU_SCHED_RESOURCES];
 	bool             stopping;
 	uint64_t         next_id;
 	uint64_t         next_seq;
@@ -57,34 +55,14 @@ struct npu_scheduler {
 	pthread_t        workers[];
 };
 
-uint64_t npu_hash_init(void)
-{
-	return 14695981039346656037ULL;
-}
-
-uint64_t npu_hash_update(uint64_t h, const void *data, size_t len)
-{
-	const uint8_t *p = (const uint8_t *)data;
-	for (size_t i = 0; i < len; i++) {
-		h ^= (uint64_t)p[i];
-		h *= 1099511628211ULL;
-	}
-	return h;
-}
-
-uint64_t npu_hash_bytes(const void *data, size_t len)
-{
-	return npu_hash_update(npu_hash_init(), data, len);
-}
-
 static size_t pick_next_job(const struct npu_scheduler *sched)
 {
 	size_t best = sched->cap;
 	for (size_t i = 0; i < sched->cap; i++) {
 		const struct job_slot *j = &sched->slots[i];
 		/* Leave blocked jobs queued and cancelable. An idle worker can
-		 * take the next eligible model even at a lower priority. */
-		if (j->state != JOB_QUEUED || sched->model_busy[j->model_idx])
+		 * take the next eligible job even at a lower priority. */
+		if (j->state != JOB_QUEUED || sched->busy[j->resource])
 			continue;
 		if (best == sched->cap ||
 		    j->priority > sched->slots[best].priority ||
@@ -96,20 +74,13 @@ static size_t pick_next_job(const struct npu_scheduler *sched)
 	return best;
 }
 
-uint64_t now_us(void)
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
-}
-
 /* Publish only after cleanup, so a readable fd also means the buffers
  * are no longer in use. Detached jobs still notify their fd owner. */
 static void finish_job(struct npu_scheduler *sched, struct job_slot *j, int status)
 {
 	pthread_mutex_lock(&sched->mu);
 	if (j->state == JOB_RUNNING)
-		sched->model_busy[j->model_idx] = false;
+		sched->busy[j->resource] = false;
 	j->status = status;
 	j->state = JOB_DONE;
 	if (j->event_fd >= 0) {
@@ -129,13 +100,11 @@ static void finish_job(struct npu_scheduler *sched, struct job_slot *j, int stat
 static void discard_queued(struct npu_scheduler *sched, struct job_slot *j, int status)
 {
 	j->state = JOB_CANCELING;
-	npu_job_cleanup_fn cleanup = j->cleanup;
-	void *arg = j->arg;
-	j->cleanup = NULL;
-	j->arg = NULL;
+	struct npu_job job = j->job;
+	j->job = (struct npu_job){0};
 	pthread_mutex_unlock(&sched->mu);
-	if (cleanup)
-		cleanup(arg);
+	if (job.cleanup)
+		job.cleanup(job.arg);
 	finish_job(sched, j, status);
 }
 
@@ -184,24 +153,15 @@ static void *worker_main(void *arg)
 			pthread_mutex_lock(&sched->mu);
 			continue;
 		}
-		sched->model_busy[j->model_idx] = true;
+		sched->busy[j->resource] = true;
 		j->state = JOB_RUNNING;
 		j->profile.queue_us = j->started_at - j->queued_at;
 		j->profile.flags = NPU_PROFILE_QUEUE;
-		npu_job_fn fn = j->fn;
-		npu_job_cleanup_fn cleanup = j->cleanup;
-		void *job_arg = j->arg;
-		j->arg = NULL;
-		j->cleanup = NULL;
+		struct npu_job job = j->job;
+		j->job = (struct npu_job){0};
 		pthread_mutex_unlock(&sched->mu);
 
-		int status = 0;
-		int rc = fn(job_arg, &status, &j->profile);
-		if (cleanup)
-			cleanup(job_arg);
-		if (rc != 0 && status == 0)
-			status = rc;
-
+		int status = npu_job_execute(job, &j->profile);
 		finish_job(sched, j, status);
 		pthread_mutex_lock(&sched->mu);
 	}
@@ -211,7 +171,8 @@ static void *worker_main(void *arg)
 
 struct npu_scheduler *npu_sched_create(size_t max_jobs, size_t workers, uint32_t timeout_ms)
 {
-	if (!timeout_ms || timeout_ms > INT32_MAX || !max_jobs || !workers || workers > max_jobs || workers > MAX_MODEL_INSTANCES)
+	if (!timeout_ms || timeout_ms > INT32_MAX || !max_jobs || !workers ||
+	    workers > max_jobs || workers > NPU_SCHED_RESOURCES)
 		return NULL;
 	struct npu_scheduler *sched = calloc(1, sizeof(*sched) + workers * sizeof(pthread_t));
 	if (!sched)
@@ -257,8 +218,8 @@ void npu_sched_destroy(struct npu_scheduler *sched)
 		pthread_join(sched->workers[i], NULL);
 
 	for (size_t i = 0; i < sched->cap; i++) {
-		if (sched->slots[i].cleanup)
-			sched->slots[i].cleanup(sched->slots[i].arg);
+		if (sched->slots[i].job.cleanup)
+			sched->slots[i].job.cleanup(sched->slots[i].job.arg);
 	}
 	pthread_cond_destroy(&sched->cv_done);
 	pthread_cond_destroy(&sched->cv_work);
@@ -268,10 +229,10 @@ void npu_sched_destroy(struct npu_scheduler *sched)
 }
 
 int npu_sched_submit(struct npu_scheduler *sched, int owner_client, uint64_t owner_session,
-		     size_t model_idx, int priority, npu_job_fn fn, npu_job_cleanup_fn cleanup,
-		     void *arg, uint64_t *out_job_id, int *out_event_fd)
+		     size_t resource, int priority, struct npu_job job,
+		     uint64_t *out_job_id, int *out_event_fd)
 {
-	if (!sched || !owner_session || model_idx >= MAX_MODEL_INSTANCES || !fn || !out_job_id)
+	if (!sched || !owner_session || resource >= NPU_SCHED_RESOURCES || !job.run || !out_job_id)
 		return NPU_ERR_PROTO;
 	pthread_mutex_lock(&sched->mu);
 	if (sched->stopping) {
@@ -308,11 +269,9 @@ int npu_sched_submit(struct npu_scheduler *sched, int owner_client, uint64_t own
 	j->owner_session = owner_session;
 	j->id = sched->next_id++;
 	j->seq = sched->next_seq++;
-	j->model_idx = model_idx;
+	j->resource = resource;
 	j->priority = priority;
-	j->fn = fn;
-	j->cleanup = cleanup;
-	j->arg = arg;
+	j->job = job;
 	j->status = 0;
 
 	*out_job_id = j->id;

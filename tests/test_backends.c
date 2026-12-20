@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-/* On-device numerical checks for the EDMA and Graph backends. */
+/* On-device numerical checks for the EDMA, MVPU and Graph backends. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/dma-buf.h>
@@ -45,6 +45,74 @@ static int sync_buf(int fd, uint64_t flags)
 		rc = ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
 	} while (rc && errno == EINTR);
 	return rc;
+}
+
+/* Exercise independent devices on one client context. A small model may
+ * finish first, so completion order is diagnostic, not a timing assertion. */
+int test_mvpu_overlap(npu_ctx *ctx, npu_inference *infer, const struct npu_model_info *info)
+{
+	struct npu_caps caps;
+	if (npu_get_caps(ctx, &caps))
+		return 1;
+	if (!(caps.backends & NPU_BACKEND_MVPU_CL)) {
+		puts("SKIP: optional MVPU unavailable");
+		return 0;
+	}
+	struct test_buf src = { .fd = -1 }, dst = { .fd = -1 }, vec = { .fd = -1 };
+	const char *source = "__kernel void inc(__global int *v) { v[get_global_id(0)] += 1; }";
+	npu_cl_kernel *kernel = npu_cl_build(ctx, "inc", source);
+	int failed = 1;
+	if (!kernel || alloc_buf(ctx, &src, npu_tensor_storage_bytes(&info->inputs[0])) ||
+	    alloc_buf(ctx, &dst, npu_tensor_storage_bytes(&info->outputs[0])) ||
+	    alloc_buf(ctx, &vec, 1024 * sizeof(int32_t)))
+		goto done;
+	if (sync_buf(src.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE))
+		goto done;
+	memset(src.data, 0, src.size);
+	if (sync_buf(src.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) ||
+	    sync_buf(vec.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE))
+		goto done;
+	int32_t *values = vec.data;
+	for (int i = 0; i < 1024; i++)
+		values[i] = i;
+	if (sync_buf(vec.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE))
+		goto done;
+	struct npu_cl_launch_desc desc = {
+		.work_dim = 1, .gsz = { 1024 }, .num_buffers = 1,
+		.buffers = { { .fd = vec.fd, .mode = NPU_CL_BUF_RW, .bytes = vec.size } },
+	};
+	struct npu_profile cl, dla;
+	/* Warm the compiler and driver before comparing completion order. */
+	if (npu_cl_run(kernel, &desc, NULL))
+		goto done;
+	uint64_t job;
+	if (npu_submit(infer, &src.fd, 1, &dst.fd, 1, &job, NULL))
+		goto done;
+	int launch = npu_cl_run(kernel, &desc, &cl);
+	int rc = npu_wait(infer, job, 0, &dla);
+	int pending = rc == NPU_ERR_TIMEOUT;
+	if (pending)
+		rc = npu_wait(infer, job, -1, &dla);
+	if (rc || launch || !(cl.flags & NPU_PROFILE_EXEC) || !(dla.flags & NPU_PROFILE_EXEC))
+		goto done;
+	if (sync_buf(vec.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ))
+		goto done;
+	unsigned errors = 0;
+	for (int i = 0; i < 1024; i++)
+		errors += values[i] != i + 2;
+	if (sync_buf(vec.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ) || errors)
+		goto done;
+	printf("PASS: MVPU + DLA, 1024 values, DLA outstanding after CL launch=%d\n", pending);
+	failed = 0;
+done:
+	if (failed)
+		fprintf(stderr, "FAIL: concurrent MVPU and DLA execution (%s)\n",
+			npu_strerror(npu_last_error(ctx)));
+	npu_cl_release(kernel);
+	free_buf(&vec);
+	free_buf(&dst);
+	free_buf(&src);
+	return failed;
 }
 
 /* Verify the active rectangle, all pitch gaps and a guard beyond the final row. */
@@ -220,8 +288,9 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 		 input, n == 2 ? input : "", n == 2 ? "," : "",
 		 fused ? input : "", fused ? "," : "", output, ins, n + fused, ins, n,
 		 fused ? ",{\"opcode_index\":1,\"inputs\":[2],\"outputs\":[3]}" : "");
-	struct npu_open_opts opts = { .priority = NPU_PRIO_HIGH, .flags = NPU_OPT_DEEP_FUSION };
-	npu_session *s = npu_open_graph_json(ctx, json, strlen(json), &opts);
+	struct npu_open_opts opts = { .priority = NPU_PRIO_HIGH, .flags = NPU_OPT_LOW_LATENCY };
+	npu_graph_model *graph = npu_graph_compile_json(ctx, json, strlen(json), &opts);
+	npu_inference *s = npu_graph_inference(graph);
 	int rc = -1;
 	if (!s) {
 		fprintf(stderr, "Graph %s open failed (%d)\n", op, npu_last_error(ctx));
@@ -231,7 +300,7 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 	if (npu_get_info(s, &info) || info.num_inputs != (uint32_t)n ||
 	    info.num_outputs != 1 || info.dmabuf_mode != NPU_DMABUF_DIRECT ||
 	    info.backend != NPU_BACKEND_GRAPH || info.options.effective.priority != NPU_PRIO_HIGH ||
-	    info.options.applied != NPU_OPT_PRIORITY || info.options.ignored != NPU_OPT_DEEP_FUSION ||
+	    info.options.applied != NPU_OPT_PRIORITY || info.options.ignored != NPU_OPT_LOW_LATENCY ||
 	    !(info.inputs[0].flags & NPU_TENSOR_LAYOUT) || info.inputs[0].layout != NPU_LAYOUT_NHWC ||
 	    !(info.outputs[0].flags & NPU_TENSOR_SHAPE) ||
 	    !!(info.outputs[0].flags & NPU_TENSOR_QUANTIZATION) != !!quantized ||
@@ -260,20 +329,20 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 	int status;
 	if (fused) {
 		struct npu_open_opts strict = opts;
-		strict.required = NPU_OPT_DEEP_FUSION;
-		npu_session *unsupported = npu_open_graph_json(ctx, json, strlen(json), &strict);
+		strict.required = NPU_OPT_LOW_LATENCY;
+		npu_graph_model *unsupported = npu_graph_compile_json(ctx, json, strlen(json), &strict);
 		if (unsupported || npu_last_error(ctx) != NPU_ERR_UNSUPPORTED) {
-			npu_close(unsupported);
+			npu_graph_close(unsupported);
 			goto done;
 		}
 		/* Reuse the live graph, then close one session while the other runs. */
-		npu_session *peer = npu_open_graph_json(ctx, json, strlen(json), &opts);
+		npu_graph_model *peer = npu_graph_compile_json(ctx, json, strlen(json), &opts);
 		if (!peer)
 			goto done;
 		uint64_t job = 0;
 		int event_fd = -1;
 		status = npu_submit(s, fds, n, fds + n, 1, &job, &event_fd);
-		npu_close(peer);
+		npu_graph_close(peer);
 		if (!status) {
 			int ep = epoll_create1(EPOLL_CLOEXEC);
 			struct epoll_event ev = { .events = EPOLLIN };
@@ -326,7 +395,7 @@ static int test_graph(npu_ctx *ctx, const char *op, unsigned side, int quantized
 done:
 	for (int i = 0; i <= n; i++)
 		free_buf(&bufs[i]);
-	npu_close(s);
+	npu_graph_close(graph);
 	printf("%s: Graph %s %s (%u elements)\n", rc ? "FAIL" : "PASS",
 	       quantized ? "uint8" : "fp32", op, count);
 	return rc;

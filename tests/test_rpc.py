@@ -16,6 +16,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 build = Path(sys.argv[1]).resolve()
+os.environ.pop('NPU_MVPU_SOCK', None)
 lib = c.CDLL(str(build / 'test-client.so'), use_errno=True)
 ptr, size, u64 = c.c_void_p, c.c_size_t, c.c_uint64
 
@@ -35,8 +36,9 @@ def api(name, result, *args):
 
 connect = api('connect', ptr, c.c_char_p)
 disconnect = api('disconnect', None, ptr)
-open_fd = api('open_fd', ptr, ptr, c.c_int, c.c_uint32, ptr)
-close = api('close', None, ptr)
+dla_open_fd = api('dla_open_fd', ptr, ptr, c.c_int, ptr)
+dla_inference = api('dla_inference', ptr, ptr)
+dla_close = api('dla_close', None, ptr)
 get_caps = api('get_caps', c.c_int, ptr, ptr)
 get_info = api('get_info', c.c_int, ptr, ptr)
 alloc = api('alloc_dmabuf', c.c_int, ptr, size, ptr)
@@ -46,11 +48,32 @@ pending_job = api('pending_job', u64, ptr)
 cancel = api('cancel', c.c_int, ptr, u64)
 wait = api('wait', c.c_int, ptr, u64, c.c_int, ptr)
 edma = api('edma_run', c.c_int, ptr, c.c_int, c.c_int, ptr, ptr)
-open_graph = api('open_graph_json', ptr, ptr, c.c_char_p, size, ptr)
+open_graph = api('graph_compile_json', ptr, ptr, c.c_char_p, size, ptr)
+cl_build = api('cl_build', ptr, ptr, c.c_char_p, c.c_char_p)
+cl_run = api('cl_run', c.c_int, ptr, ptr, ptr)
+cl_release = api('cl_release', None, ptr)
 last_error = api('last_error', c.c_int, ptr)
 
 
+class DlaModel:
+    def __init__(self, handle):
+        self.handle = handle
+        self._as_parameter_ = ptr(dla_inference(handle))
+        assert self._as_parameter_.value
+
+
+def open_fd(ctx, fd, opts):
+    model = dla_open_fd(ctx, fd, opts)
+    return DlaModel(model) if model else None
+
+
+def close(model):
+    dla_close(model.handle)
+
+
 UNKNOWN, DIRECT, COPY = range(3)
+PROTOCOL = 7
+NO_CACHE, LOW_LATENCY, PRIORITY, BOOST_HINT, COMPILE_OPTS = (1 << i for i in range(5))
 
 
 u32 = c.c_uint32
@@ -64,13 +87,12 @@ class Caps(c.Structure):
     _fields_ = [(k, u32) for k in ('proto_version', 'backends', 'flags', 'mdla_cores', 'mvpu_cores',
                                   'max_wg_size', 'max_io', 'max_models', 'max_sessions',
                                   'max_jobs', 'max_workers')]
-    _fields_ += [(k, BackendCaps) for k in ('dla', 'tflite', 'graph', 'mvpu', 'edma')]
+    _fields_ += [(k, BackendCaps) for k in ('dla', 'graph', 'mvpu', 'edma')]
 
 
 class Options(c.Structure):
-    _fields_ = [(k, u32) for k in ('flags', 'required', 'accel', 'priority', 'boost',
-                                  'duration', 'warmup', 'exec_ms', 'compile_ms', 'partitions')]
-    _fields_ += [('cache', c.c_char * 128), ('compile', c.c_char * 128)]
+    _fields_ = [(k, u32) for k in ('flags', 'required', 'priority', 'boost')]
+    _fields_ += [('compile_opts', c.c_char * 128)]
 
 
 class Tensor(c.Structure):
@@ -101,7 +123,7 @@ def check_path(ctx, session, mode):
     assert info.requested == (info.applied | info.ignored)
     assert info.effective.boost == 0 and info.vendor_priority == 0
     if info.requested:
-        assert (info.applied, info.ignored, info.effective.priority) == (64, 128, 3)
+        assert (info.applied, info.ignored, info.effective.priority) == (PRIORITY, BOOST_HINT, 3)
     else:
         assert info.effective.priority == 2
 
@@ -109,42 +131,48 @@ def check_path(ctx, session, mode):
 def check_options(path, ctx, model):
     oversized = temp_fd('too-large')
     os.ftruncate(oversized, (256 << 20) + 1)
-    assert not open_fd(ctx, oversized, 0, None) and last_error(ctx) == -3
+    assert not open_fd(ctx, oversized, None) and last_error(ctx) == -3
     os.close(oversized)
+    tflite = temp_fd('uncompiled')
+    os.write(tflite, b'1234TFL3model')
+    assert not open_fd(ctx, tflite, None) and last_error(ctx) == -11
+    os.close(tflite)
     # The test runtime has no QoS setter.
-    for opts in [Options(required=128, boost=80), Options(accel=2), Options(exec_ms=1)]:
-        assert not open_fd(ctx, model, 0, c.byref(opts)) and last_error(ctx) == -11
-    invalid = [Options(flags=4, accel=2), Options(required=128), Options(boost=101),
-                 Options(warmup=33), Options(duration=60001), Options(exec_ms=60001),
-                 Options(compile_ms=300001), Options(partitions=1025), Options(cache=b'/tmp'),
-                 Options(cache=b'/tmp/npu-mt6895/../other')]
+    for opts in [Options(required=BOOST_HINT, boost=80),
+                 Options(required=LOW_LATENCY, flags=LOW_LATENCY),
+                 Options(required=COMPILE_OPTS, compile_opts=b'graph-only')]:
+        assert not open_fd(ctx, model, c.byref(opts)) and last_error(ctx) == -11
+    invalid = [Options(flags=PRIORITY), Options(flags=1 << 31), Options(required=BOOST_HINT),
+               Options(boost=101), Options(compile_opts=b'x' * 128)]
     for opts in invalid:
-        assert not open_fd(ctx, model, 0, c.byref(opts)) and last_error(ctx) == -1
+        assert not open_fd(ctx, model, c.byref(opts)) and last_error(ctx) == -1
     for priority in (4, 90, 100, 110, 0xffffffff):
         bad = c.byref(Options(priority=priority))
-        assert not open_fd(ctx, model, 0, bad) and last_error(ctx) == -1
+        assert not open_fd(ctx, model, bad) and last_error(ctx) == -1
 
     # Bypass client checks and exercise the server's length and priority checks.
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as raw:
         raw.connect(path)
         raw.settimeout(2)
-        assert struct.unpack('=IIi', raw.recv(12)) == (0x524e5055, 6, 0)
+        assert struct.unpack('=IIi', raw.recv(12)) == (0x524e5055, PROTOCOL, 0)
 
         def reject(length, options, *extra_fds, expected=-1):
-            head = struct.pack('=IIIIQQII', 0x524e5055, 6, 8, 0, 0, length, 0, 0)
+            head = struct.pack('=IIIIQQII', 0x524e5055, PROTOCOL, 8, length, 0, 0, 0, 0)
             req = head + bytes(options)
             rights = struct.pack(f'={1 + len(extra_fds)}i', model, *extra_fds)
             raw.sendmsg([req], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)])
-            assert struct.unpack_from('=IIi', raw.recv(4096)) == (0x524e5055, 6, expected)
+            assert struct.unpack_from('=IIi', raw.recv(4096)) == (0x524e5055, PROTOCOL, expected)
 
         for opts in [*invalid, Options(priority=90)]:
             reject(c.sizeof(opts), opts)
-        reject(296, bytes(295))
-        reject(296, bytes(297))
+        size = c.sizeof(Options)
+        assert size == 144
+        reject(size, bytes(size - 1))
+        reject(size, bytes(size + 1))
         reject(0, Options())
-        reject(295, Options(priority=1))
-        reject(297, Options(priority=1))
-        reject(296, Options(priority=1), model, expected=-4)
+        reject(size - 1, Options(priority=1))
+        reject(size + 1, Options(priority=1))
+        reject(size, Options(priority=1), model, expected=-4)
 
 
 def check_backend_validation(ctx, src, dst):
@@ -207,37 +235,37 @@ def exercise(path, daemon, pool, forced, workers):
     assert a and b
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as legacy:
         legacy.connect(path)
-        assert struct.unpack('=IIi', legacy.recv(12)) == (0x524e5055, 6, 0)
-        for version, length in [(1, 104), (2, 104), (2, 336), (3, 336), (4, 336), (5, 336), (6, 39), (6, 41), (6, 353)]:
+        assert struct.unpack('=IIi', legacy.recv(12)) == (0x524e5055, PROTOCOL, 0)
+        for version, length in [(PROTOCOL - 1, 40), (PROTOCOL, 39), (PROTOCOL, 41), (PROTOCOL, 353)]:
             req = struct.pack('=III', 0x524e5055, version, 7)
             legacy.sendall(req.ljust(length, b'\0'))
             reply = legacy.recv(4096)
-            assert len(reply) == 16 and struct.unpack_from('=IIi', reply) == (0x524e5055, 6, -1)
-        legacy.sendall(struct.pack('=III', 0x524e5055, 6, 7).ljust(40, b'\0'))
-        assert len(legacy.recv(4096)) == 120
+            assert len(reply) == 16 and struct.unpack_from('=IIi', reply) == (0x524e5055, PROTOCOL, -1)
+        legacy.sendall(struct.pack('=III', 0x524e5055, PROTOCOL, 7).ljust(40, b'\0'))
+        assert len(legacy.recv(4096)) == 16 + c.sizeof(Caps)
 
     model = temp_fd('test-model')
     os.write(model, b'mock dla model')
     offset = os.lseek(model, 3, os.SEEK_SET)
     check_options(path, a, model)
     opts = c.byref(Options(priority=3, boost=80)) if not forced else None
-    opening = pool.submit(open_fd, a, model, 0, opts)
+    opening = pool.submit(open_fd, a, model, opts)
     assert daemon.stdout.read(1) == b'C'
     caps = Caps()
     assert pool.submit(get_caps, b, c.byref(caps)).result(timeout=2) == 0
-    assert caps.proto_version == 6 and caps.max_io == 16
+    assert caps.proto_version == PROTOCOL and caps.max_io == 16
     assert (caps.max_models, caps.max_sessions, caps.max_jobs, caps.max_workers) == (64, 64, 64, workers)
     assert caps.backends & 1 and caps.dla.flags & 0xe0 == 0xe0
-    assert not caps.dla.options & 128 and caps.dla.options & 64 and caps.dla.metadata == 0x70
+    assert caps.dla.options == (NO_CACHE | PRIORITY) and caps.dla.metadata == 0x70
     # A different key in the same backend can compile while the first
     # create call is blocked. The last release must not hold the registry.
     extra_model = temp_fd('independent')
     os.write(extra_model, b'L slow release')
-    loading = pool.submit(open_fd, b, extra_model, 0, opts)
+    loading = pool.submit(open_fd, b, extra_model, opts)
     assert select.select([daemon.stdout], [], [], 2)[0] and daemon.stdout.read(1) == b'C'
     matching_ctx = connect(path)
     assert matching_ctx
-    matching = pool.submit(open_fd, matching_ctx, model, 0, opts)
+    matching = pool.submit(open_fd, matching_ctx, model, opts)
     daemon.stdin.write(b'CC')
     first = opening.result(timeout=2)
     shared = matching.result(timeout=2)
@@ -248,12 +276,12 @@ def exercise(path, daemon, pool, forced, workers):
     assert independent
     releasing = pool.submit(close, independent)
     assert daemon.stdout.read(1) == b'F'
-    second = pool.submit(open_fd, a, model, 0, opts).result(timeout=2)
+    second = pool.submit(open_fd, a, model, opts).result(timeout=2)
     daemon.stdin.write(b'F')
     releasing.result(timeout=2)
     os.close(extra_model)
     # Another connection must reuse the same live instance.
-    peer = pool.submit(open_fd, b, model, 0, opts).result(timeout=2)
+    peer = pool.submit(open_fd, b, model, opts).result(timeout=2)
     assert first and second and peer and os.lseek(model, 0, os.SEEK_CUR) == offset
     assert last_error(a) == 0
     if hasattr(os, 'memfd_create'):
@@ -263,9 +291,9 @@ def exercise(path, daemon, pool, forced, workers):
             seals = fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
             fcntl.fcntl(source, fcntl.F_ADD_SEALS, seals | (fcntl.F_SEAL_WRITE if immutable else 0))
             daemon.stdin.write(b'C')
-            live = open_fd(a, source, 0, opts)
+            live = open_fd(a, source, opts)
             assert live and daemon.stdout.read(1) == b'C'
-            shared = pool.submit(open_fd, b, source, 0, opts).result(timeout=2)
+            shared = pool.submit(open_fd, b, source, opts).result(timeout=2)
             assert shared and os.lseek(source, 0, os.SEEK_CUR) == os.fstat(source).st_size
             os.close(source)
             close(live)
@@ -275,7 +303,7 @@ def exercise(path, daemon, pool, forced, workers):
     different = temp_fd("other-content")
     os.write(different, b'x' * os.fstat(model).st_size)
     daemon.stdin.write(b'C')
-    other_session = open_fd(b, different, 0, opts)
+    other_session = open_fd(b, different, opts)
     assert other_session and daemon.stdout.read(1) == b'C'
     close(other_session)
     os.close(different)
@@ -283,7 +311,7 @@ def exercise(path, daemon, pool, forced, workers):
     private = []
     for _ in range(2):
         daemon.stdin.write(b'C')
-        private.append(open_fd(a, model, 0, c.byref(Options(flags=16))))
+        private.append(open_fd(a, model, c.byref(Options(flags=NO_CACHE))))
         assert private[-1] and daemon.stdout.read(1) == b'C'
     close(private.pop())
     independent = private.pop()
@@ -298,11 +326,11 @@ def exercise(path, daemon, pool, forced, workers):
     check_path(a, second, COPY if forced else UNKNOWN)
 
     # The limit counts three shared handles and one private handle across clients.
-    extra = [open_fd(a, model, 0, opts) for _ in range(caps.max_sessions - 4)]
+    extra = [open_fd(a, model, opts) for _ in range(caps.max_sessions - 4)]
     assert all(extra)
-    assert not open_fd(b, model, 0, opts) and last_error(b) == -8
+    assert not open_fd(b, model, opts) and last_error(b) == -8
     close(extra.pop())
-    extra.append(open_fd(b, model, 0, opts))
+    extra.append(open_fd(b, model, opts))
     assert extra[-1] and last_error(b) == 0
     for session in extra:
         close(session)
@@ -384,9 +412,108 @@ def exercise(path, daemon, pool, forced, workers):
     assert wait(second, kept, 2000, None) == 0
     close(second)
     close(peer)
+    # Close the only handle while running.
+    # The job owns the model until cleanup, which must precede eventfd.
+    os.pwrite(model, b'L release after run', 0)
+    daemon.stdin.write(b'C')
+    held = open_fd(a, model, None)
+    assert held and daemon.stdout.read(1) == b'C'
+    finished = c.c_int()
+    enqueue(held, c.byref(finished))
+    assert daemon.stdout.read(1) == b'R'
+    pool.submit(close, held).result(timeout=2)
+    assert not select.select([daemon.stdout, finished.value], [], [], 0)[0]
+    daemon.stdin.write(b'R')
+    assert daemon.stdout.read(1) == b'F'
+    assert not select.select([finished.value], [], [], 0)[0]
+    daemon.stdin.write(b'F')
+    assert select.select([finished.value], [], [], 2)[0]
+    os.close(finished.value)
+    print('PASS: detached inference retains the model until completion')
+    # A peer can also disappear without releasing its handle.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as raw:
+        raw.connect(path)
+        raw.settimeout(2)
+        assert struct.unpack('=IIi', raw.recv(12)) == (0x524e5055, PROTOCOL, 0)
+        daemon.stdin.write(b'C')
+        req = struct.pack('=IIIIQQII', 0x524e5055, PROTOCOL, 8, 0, 0, 0, 0, 0)
+        raw.sendmsg([req], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack('i', model))])
+        assert struct.unpack_from('=IIi', raw.recv(4096)) == (0x524e5055, PROTOCOL, 0)
+        assert daemon.stdout.read(1) == b'C'
+    assert daemon.stdout.read(1) == b'F'
+    daemon.stdin.write(b'F')
     disconnect(a)
     disconnect(b)
     for fd in (src.value, dst.value, other.value, model):
+        os.close(fd)
+
+
+class ClBuffer(c.Structure):
+    _fields_ = [('fd', c.c_int), ('mode', u32), ('offset', u64), ('bytes', u64)]
+
+
+class Launch(c.Structure):
+    _fields_ = [('dim', u32), ('gsz', u32 * 3), ('num_buffers', u32),
+                ('buffers', ClBuffer * 16), ('num_scalars', u32),
+                ('scalars', u32 * 8), ('repeat', u32)]
+
+
+def exercise_parallel(path, daemon, pool):
+    ctx = connect_ready(path, daemon)
+    mvpu_sock = os.path.join(os.path.dirname(path), b'mvpu.sock')
+    model, src, dst = [temp_fd(name) for name in ('parallel', 'src', 'dst')]
+    os.write(model, b'parallel dla model')
+    for fd in (src, dst):
+        os.ftruncate(fd, 8192)
+    daemon.stdin.write(b'C')
+    dla = open_fd(ctx, model, None)
+    assert dla and daemon.stdout.read(1) == b'C'
+    with subprocess.Popen([build / 'test-mvpud', '--socket', mvpu_sock,
+                           '--mvpu-lib', build / 'mock-mvpu.so']) as mvpu:
+        try:
+            for _ in range(200):
+                if os.path.exists(mvpu_sock):
+                    break
+                assert mvpu.poll() is None
+                time.sleep(.01)
+            caps = Caps()
+            assert get_caps(ctx, c.byref(caps)) == 0 and caps.backends & 2
+            source = b'__kernel void ping(void) {}'
+            assert not cl_build(ctx, b'unknown', source) and last_error(ctx) == -7
+            kernel = cl_build(ctx, b'ping', source)
+            assert kernel
+            # Neither a zero ID nor another connection's kernel can be closed.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+                peer.connect(mvpu_sock)
+                peer.settimeout(2)
+                assert struct.unpack('=IIi', peer.recv(12)) == (0x524e5055, PROTOCOL, 0)
+                for sid in (0, 1):
+                    peer.sendall(struct.pack('=IIIIQQII', 0x524e5055, PROTOCOL, 4, 0, sid, 0, 0, 0))
+                    assert struct.unpack('=IIiI', peer.recv(4096)) == (0x524e5055, PROTOCOL, -2, 4)
+            # Each daemon issued ID 1. The synchronous call owns the npud
+            # stream until its runtime checkpoint is released below.
+            pending = pool.submit(run_sync, dla, c.byref(c.c_int(src)), 1,
+                                  c.byref(c.c_int(dst)), 1, None)
+            assert daemon.stdout.read(1) == b'R'
+            try:
+                launch = Launch(dim=1, gsz=(1, 0, 0))
+                profile = Profile()
+                call = pool.submit(cl_run, kernel, c.byref(launch), c.byref(profile))
+                assert call.result(timeout=2) == 0 and profile.flags == 7
+                assert not pending.done()
+                pool.submit(cl_release, kernel).result(timeout=2)
+                assert last_error(ctx) == 0 and not pending.done()
+            finally:
+                daemon.stdin.write(b'R')
+            assert pending.result(timeout=2) == 0
+            check_path(ctx, dla, DIRECT)
+            close(dla)
+            disconnect(ctx)
+            print('PASS: MVPU launch and release during blocked DLA run on one context')
+        finally:
+            mvpu.terminate()
+            assert mvpu.wait(timeout=3) == 0
+    for fd in (model, src, dst):
         os.close(fd)
 
 
@@ -404,7 +531,7 @@ def exercise_recovery(path, daemon, pool):
         os.ftruncate(fd, 8192)
     i, o = c.c_int(src), c.c_int(dst)
     daemon.stdin.write(b'C')
-    s = open_fd(ctx, model, 0, None)
+    s = open_fd(ctx, model, None)
     assert s and daemon.stdout.read(1) == b'C'
     # A stuck backend must not make synchronous calls wait forever or
     # let another job use the model before the first completes.
@@ -427,7 +554,7 @@ def exercise_recovery(path, daemon, pool):
     # The first model's FD fallback must not disable the second model's probe.
     os.pwrite(model, b'D direct fd ', 0)
     daemon.stdin.write(b'C')
-    direct = open_fd(ctx, model, 0, None)
+    direct = open_fd(ctx, model, None)
     assert direct and daemon.stdout.read(1) == b'C'
     check_path(ctx, direct, UNKNOWN)
     daemon.stdin.write(b'R')
@@ -443,7 +570,7 @@ def exercise_recovery(path, daemon, pool):
     print('PASS: admission, bounded waits, queue expiry, per-model DMA-BUF mode')
 
 
-def run(tmp, threads, forced=False, workers=None, recovery=False):
+def run(tmp, threads, forced=False, workers=None, recovery=False, parallel=False):
     sock = os.fsencode(tmp + '/npu.sock')
     args = ['--no-dmabuf-fd'] if forced else []
     if recovery:
@@ -455,7 +582,9 @@ def run(tmp, threads, forced=False, workers=None, recovery=False):
                           stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, bufsize=0) as proc:
         try:
-            if recovery:
+            if parallel:
+                exercise_parallel(sock, proc, threads)
+            elif recovery:
                 exercise_recovery(sock, proc, threads)
             else:
                 exercise(sock, proc, threads, forced, workers or 2)
@@ -475,4 +604,5 @@ with tempfile.TemporaryDirectory(prefix='npud-test-') as tmp, ThreadPoolExecutor
     run(tmp, threads, forced=True)
     run(tmp, threads, workers=1)
     run(tmp, threads, workers=1, recovery=True)
+    run(tmp, threads, workers=1, parallel=True)
 print('PASS: test_rpc')

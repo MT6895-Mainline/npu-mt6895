@@ -87,14 +87,9 @@ static void usage(const char *prog)
 		"       %s [--sock PATH] info <model_path>\n"
 		"       %s [--sock PATH] run <model_path> [options] --zeros | <in0.bin> [in1.bin ...]\n"
 		"Options for run:\n"
-		"  --deep-fusion          Enable TFLite deep operator fusion\n"
-		"  --low-latency          Enable TFLite low-latency mode\n"
-		"  --no-fp16              Disable FP16 relaxation for FP32 models\n"
-		"  --disallow-cpu         Disallow CPU fallback partition\n"
+		"  --low-latency          Request low-latency DLA execution\n"
 		"  --priority low|medium|high\n"
 		"  --boost <1..100>       Set boost hint\n"
-		"  --warmup <N>           Warmup runs during compilation\n"
-		"  --cache-dir <PATH>     TFLite cache at " NPU_CACHE_DIR "\n"
 		"  --async                Submit via priority scheduler (npu_submit/npu_wait)\n",
 		prog, prog, prog);
 }
@@ -128,14 +123,13 @@ int main(int argc, char **argv)
 			goto out;
 		}
 		printf("proto_version=%u\n"
-		       "backends=0x%x (dla=%d tflite=%d mvpu_cl=%d graph=%d edma=%d)\n"
+		       "backends=0x%x (dla=%d mvpu_cl=%d graph=%d edma=%d)\n"
 		       "flags=0x%x (dmabuf_direct=%d async_sched=%d open_fd=%d multi_opts=%d mvpu_batch=%d)\n"
 		       "mdla_cores=%u mvpu_cores=%u max_wg_size=%u max_io=%u "
 		       "max_models=%u max_sessions=%u max_jobs=%u max_workers=%u\n",
 		       c.proto_version,
 		       c.backends,
 		       !!(c.backends & NPU_BACKEND_DLA),
-		       !!(c.backends & NPU_BACKEND_TFLITE),
 		       !!(c.backends & NPU_BACKEND_MVPU_CL),
 		       !!(c.backends & NPU_BACKEND_GRAPH),
 		       !!(c.backends & NPU_BACKEND_EDMA),
@@ -148,7 +142,6 @@ int main(int argc, char **argv)
 		       c.mdla_cores, c.mvpu_cores, c.max_wg_size, c.max_io,
 		       c.max_models, c.max_sessions, c.max_jobs, c.max_workers);
 		print_caps("dla", &c.dla);
-		print_caps("tflite", &c.tflite);
 		print_caps("graph", &c.graph);
 		print_caps("mvpu", &c.mvpu);
 		print_caps("edma", &c.edma);
@@ -173,20 +166,8 @@ int main(int argc, char **argv)
 				zeros = 1;
 				idx++;
 				break;
-			} else if (!strcmp(argv[idx], "--deep-fusion")) {
-				opts.flags |= NPU_OPT_DEEP_FUSION;
-				use_opts = 1;
-				idx++;
 			} else if (!strcmp(argv[idx], "--low-latency")) {
 				opts.flags |= NPU_OPT_LOW_LATENCY;
-				use_opts = 1;
-				idx++;
-			} else if (!strcmp(argv[idx], "--no-fp16")) {
-				opts.flags |= NPU_OPT_DISABLE_FP16;
-				use_opts = 1;
-				idx++;
-			} else if (!strcmp(argv[idx], "--disallow-cpu")) {
-				opts.flags |= NPU_OPT_DISALLOW_CPU;
 				use_opts = 1;
 				idx++;
 			} else if (!strcmp(argv[idx], "--priority") && idx + 1 < argc) {
@@ -201,14 +182,6 @@ int main(int argc, char **argv)
 				opts.boost_hint = (uint32_t)strtoul(argv[idx + 1], NULL, 10);
 				use_opts = 1;
 				idx += 2;
-			} else if (!strcmp(argv[idx], "--warmup") && idx + 1 < argc) {
-				opts.warmup_runs = (uint32_t)strtoul(argv[idx + 1], NULL, 10);
-				use_opts = 1;
-				idx += 2;
-			} else if (!strcmp(argv[idx], "--cache-dir") && idx + 1 < argc) {
-				strncpy(opts.cache_dir, argv[idx + 1], sizeof(opts.cache_dir) - 1);
-				use_opts = 1;
-				idx += 2;
 			} else if (!strcmp(argv[idx], "--async")) {
 				use_async = 1;
 				idx++;
@@ -221,21 +194,22 @@ int main(int argc, char **argv)
 		}
 	}
 
-	npu_session *sess = npu_open(ctx, model_path, use_opts ? &opts : NULL);
-	if (!sess) {
-		fprintf(stderr, "npu_open(%s) failed: %s\n",
+	npu_dla_model *model = npu_dla_open(ctx, model_path, use_opts ? &opts : NULL);
+	npu_inference *infer = npu_dla_inference(model);
+	if (!infer) {
+		fprintf(stderr, "npu_dla_open(%s) failed: %s\n",
 			model_path, npu_strerror(npu_last_error(ctx)));
 		goto out;
 	}
 	struct npu_model_info info;
-	if (npu_get_info(sess, &info) != NPU_OK) {
+	if (npu_get_info(infer, &info) != NPU_OK) {
 		fprintf(stderr, "npu_get_info failed: %s\n", npu_strerror(npu_last_error(ctx)));
-		goto close_sess;
+		goto close_model;
 	}
 	printf("Model %s: %u input(s), %u output(s)\n",
 	       model_path, info.num_inputs, info.num_outputs);
-	printf("backend=0x%x accel=%u priority=%u vendor_priority=%u boost=%u requested=0x%x applied=0x%x ignored=0x%x\n",
-	       info.backend, info.options.effective.accel_mode, info.options.effective.priority,
+	printf("backend=0x%x priority=%u vendor_priority=%u boost=%u requested=0x%x applied=0x%x ignored=0x%x\n",
+	       info.backend, info.options.effective.priority,
 	       info.options.vendor_priority, info.options.effective.boost_hint, info.options.requested,
 	       info.options.applied, info.options.ignored);
 	for (uint32_t i = 0; i < info.num_inputs; i++)
@@ -245,18 +219,18 @@ int main(int argc, char **argv)
 
 	if (!strcmp(cmd, "info")) {
 		rc = 0;
-		goto close_sess;
+		goto close_model;
 	}
 	if (strcmp(cmd, "run") != 0) {
 		usage(argv[0]);
 		rc = 2;
-		goto close_sess;
+		goto close_model;
 	}
 
 	if (!zeros && (uint32_t)(argc - idx) != info.num_inputs) {
 		fprintf(stderr, "Expected %u input file(s)\n", info.num_inputs);
 		rc = 2;
-		goto close_sess;
+		goto close_model;
 	}
 
 	int in_fds[NPU_MAX_IO], out_fds[NPU_MAX_IO];
@@ -299,11 +273,11 @@ int main(int argc, char **argv)
 	int err;
 	if (use_async) {
 		uint64_t jid = 0;
-		err = npu_submit(sess, in_fds, info.num_inputs, out_fds, info.num_outputs, &jid, NULL);
+		err = npu_submit(infer, in_fds, info.num_inputs, out_fds, info.num_outputs, &jid, NULL);
 		if (err == NPU_OK)
-			err = npu_wait(sess, jid, 30000, &profile);
+			err = npu_wait(infer, jid, 30000, &profile);
 	} else {
-		err = npu_run(sess, in_fds, info.num_inputs, out_fds, info.num_outputs, &profile);
+		err = npu_run(infer, in_fds, info.num_inputs, out_fds, info.num_outputs, &profile);
 	}
 	if (err != NPU_OK) {
 		fprintf(stderr, "inference failed: %s\n", npu_strerror(err));
@@ -336,8 +310,8 @@ free_fds:
 		if (in_fds[i] >= 0) close(in_fds[i]);
 		if (out_fds[i] >= 0) close(out_fds[i]);
 	}
-close_sess:
-	npu_close(sess);
+close_model:
+	npu_dla_close(model);
 out:
 	npu_disconnect(ctx);
 	return rc;

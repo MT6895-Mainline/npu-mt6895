@@ -17,7 +17,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -48,207 +47,71 @@ static void on_signal(int sig)
 	alarm(5);
 }
 
-/* On a cold open, read directly into the snapshot pages and hash the
- * same bytes. Only speculative cache lookups need the scratch buffer. */
-static int read_model(int fd, off_t size, uint8_t *dst, uint64_t *hash)
-{
-	uint8_t buf[65536];
-	if (hash)
-		*hash = npu_hash_init();
-	for (off_t off = 0; off < size;) {
-		size_t chunk = (size_t)(size - off);
-		if (chunk > sizeof(buf))
-			chunk = sizeof(buf);
-		uint8_t *p = dst ? dst + off : buf;
-		ssize_t n = pread(fd, p, chunk, off);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0)
-			return NPU_ERR_IO;
-		if (hash)
-			*hash = npu_hash_update(*hash, p, (size_t)n);
-		off += n;
-	}
-	return NPU_OK;
-}
-
-static int snapshot_model(int fd, off_t size, bool tflite, uint64_t *hash)
-{
-	int copy = memfd_create(tflite ? "model.tflite" : "model.dla", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-	if (copy < 0)
-		return -1;
-	if (ftruncate(copy, size))
-		goto fail;
-	void *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, copy, 0);
-	if (data == MAP_FAILED)
-		goto fail;
-	int rc = read_model(fd, size, data, hash);
-	munmap(data, size);
-	if (rc || fcntl(copy, F_ADD_SEALS, NPU_IMMUTABLE_SEALS | F_SEAL_SEAL))
-		goto fail;
-	return copy;
-fail:
-	close(copy);
-	return -1;
-}
-
-static int load_file_model(struct model_entry *m, const struct npu_open_opts *opts)
-{
-	if (m->is_tflite)
-		return NPU_ERR_UNSUPPORTED;
-	snprintf(m->id, sizeof(m->id), "fd-%zu", (size_t)(m - g_models));
-	snprintf(m->path, sizeof(m->path), "/proc/self/fd/%d", m->model_fd);
-	return neuron_load_model(m, opts);
-}
-
-static void handle_open_fd(int cidx, int cfd, const struct npu_req *req,
-			   int *fds, size_t nfds)
+static void handle_open(int cidx, int cfd, const struct npu_req *req, int *fds, size_t nfds)
 {
 	struct npu_resp resp;
-	struct npu_open_opts opts;
-	struct session_entry *s = NULL;
-	struct stat st;
-	uint8_t hdr[8];
+	init_resp(&resp, NPU_OK);
+	struct npu_open_opts opts = {0};
 	int rc = NPU_ERR_PROTO;
 
 	if (nfds != 1) {
 		rc = NPU_ERR_FDS;
 		goto done;
 	}
-	if (req->flags > NPU_FORMAT_TFLITE)
-		goto done;
-	if (req->alloc_bytes) {
-		if (req->alloc_bytes != sizeof(req->opts))
+	if (req->flags) {
+		if (req->flags != sizeof(req->opts))
 			goto done;
-		npu_decode_opts(&opts, &req->opts);
-		if (npu_validate_opts(&opts) != NPU_OK)
+		opts = req->opts;
+		if (npu_validate_opts(&opts))
 			goto done;
 	}
-
-	/* Query seals before size: the caller cannot shrink a sealed mapping.
-	 * FUTURE_WRITE alone still allows changes through existing mappings. */
-	int seals = fcntl(fds[0], F_GET_SEALS);
-	bool immutable = seals >= 0 && (seals & NPU_IMMUTABLE_SEALS) == NPU_IMMUTABLE_SEALS;
-	/* SCM_RIGHTS shares the caller's file offset, even across connections. */
-	rc = NPU_ERR_SIZE;
-	if (fstat(fds[0], &st) < 0 || st.st_size <= (off_t)sizeof(hdr) ||
-	    (uint64_t)st.st_size > NPU_MAX_MODEL_BYTES)
+	if (req->type == NPU_MSG_DLA_OPEN && req->alloc_bytes)
 		goto done;
-	rc = NPU_ERR_IO;
-	if (pread(fds[0], hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr))
+	if (req->type == NPU_MSG_GRAPH_COMPILE &&
+	    (!req->alloc_bytes || req->alloc_bytes > NPU_MAX_GRAPH_JSON_BYTES))
 		goto done;
-	bool is_tflite = req->flags == NPU_FORMAT_TFLITE ||
-			 (req->flags == NPU_FORMAT_AUTO && !memcmp(hdr + 4, "TFL3", 4));
-	s = alloc_session_slot(cidx);
+	struct inference_session *s = alloc_session_slot(cidx);
 	if (!s) {
 		rc = NPU_ERR_LIMIT;
 		goto done;
 	}
-	const struct npu_open_opts *options = req->alloc_bytes && npu_requested_opts(&opts) ? &opts : NULL;
-	immutable = immutable && S_ISREG(st.st_mode);
-	enum file_match match = probe_file_model(s, &st, immutable, is_tflite, options);
-	if (match == FILE_SHARED) {
-		rc = NPU_OK;
-		goto done;
+	if (req->type == NPU_MSG_DLA_OPEN)
+		rc = dla_open(s, fds[0], &opts);
+	else
+		rc = graph_compile_json(s, fds[0], req->alloc_bytes, &opts);
+	if (rc == NPU_OK) {
+		resp.info.session_id = s->owner.id;
+		resp.info.num_inputs = s->model->num_inputs;
+		resp.info.num_outputs = s->model->num_outputs;
+	} else {
+		release_session(s);
 	}
-	bool cache = !options || !(options->flags & NPU_OPT_NO_CACHE);
-	uint64_t hash = 0;
-	int snapshot = -1;
-	if (!immutable && match == FILE_MISS) {
-		snapshot = snapshot_model(fds[0], st.st_size, is_tflite, cache ? &hash : NULL);
-		if (snapshot < 0)
-			goto done;
-	} else if (cache) {
-		void *data = immutable ? mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fds[0], 0) : MAP_FAILED;
-		if (data != MAP_FAILED) {
-			hash = npu_hash_bytes(data, st.st_size);
-			munmap(data, st.st_size);
-		} else if (read_model(fds[0], st.st_size, NULL, &hash)) {
-			goto done;
-		}
-	}
-	struct model_entry *m;
-	rc = reserve_model(s, is_tflite, NULL, st.st_size, hash, options, &m);
-	if (rc == NPU_OK && m) {
-		if (immutable) {
-			/* Take ownership of the descriptor received through SCM_RIGHTS. */
-			m->model_fd = fds[0];
-			nfds = 0;
-			m->source_dev = st.st_dev;
-			m->source_ino = st.st_ino;
-		} else if (snapshot >= 0) {
-			m->model_fd = snapshot;
-			snapshot = -1;
-		} else {
-			/* A same-sized candidate missed. Verify the snapshot still
-			 * matches the content key reserved above. */
-			uint64_t actual;
-			m->model_fd = snapshot_model(fds[0], st.st_size, is_tflite, &actual);
-			if (m->model_fd < 0 || actual != hash)
-				rc = NPU_ERR_IO;
-		}
-		if (rc == NPU_OK)
-			rc = load_file_model(m, options);
-		publish_model(s, m, rc);
-	}
-	if (snapshot >= 0)
-		close(snapshot);
 done:
 	for (size_t i = 0; i < nfds; i++)
 		close(fds[i]);
-	init_resp(&resp, rc);
-	if (rc == NPU_OK) {
-		resp.info.session_id = s->id;
-		resp.info.num_inputs = g_models[s->model_idx].num_inputs;
-		resp.info.num_outputs = g_models[s->model_idx].num_outputs;
-	} else if (s)
-		free_session_slot(s);
+	resp.status = rc;
 	send_resp(cfd, req->type, &resp, NULL, 0);
 }
 
-struct async_run_ctx {
-	size_t model_idx;
+struct inference_job {
+	struct model_instance *model;
 	size_t nfds;
-	int    fds[NPU_MAX_IO * 2];
+	int fds[NPU_MAX_IO * 2];
 };
 
-static int run_job_fn(void *arg, int *status_out, struct npu_profile *profile)
+static int run_inference(void *arg, struct npu_profile *profile)
 {
-	struct async_run_ctx *j = (struct async_run_ctx *)arg;
-	struct model_entry *m = &g_models[j->model_idx];
-	void *mapped[NPU_MAX_IO * 2] = {0};
-	size_t map_len[NPU_MAX_IO * 2] = {0};
-	int status = NPU_OK;
-
-	int rc;
-	if (m->is_graph) {
-		status = graph_run_model(m, j->fds, j->nfds, profile);
-		rc = status;
-	} else if (m->is_tflite) {
-		rc = NPU_ERR_UNSUPPORTED;
-	} else {
-		rc = neuron_run_model(m, j->fds, j->nfds, mapped, map_len, &status, profile);
-	}
-	unmap_dmabuf_tensors(j->nfds, mapped, map_len);
-
-	if (status != NPU_OK)
-		*status_out = status;
-	else if (rc != 0)
-		*status_out = NPU_ERR_BACKEND;
-	else
-		*status_out = NPU_OK;
-	return rc;
+	struct inference_job *job = arg;
+	return job->model->ops->run(job->model, job->fds, job->nfds, profile);
 }
 
-static void run_job_cleanup(void *arg)
+static void release_inference(void *arg)
 {
-	struct async_run_ctx *j = (struct async_run_ctx *)arg;
-	if (!j)
-		return;
-	put_model(j->model_idx, true);
-	for (size_t i = 0; i < j->nfds; i++)
-		close(j->fds[i]);
-	free(j);
+	struct inference_job *job = arg;
+	put_model(job->model);
+	for (size_t i = 0; i < job->nfds; i++)
+		close(job->fds[i]);
+	free(job);
 }
 
 static void reply_wait(int cidx, int cfd, uint32_t type, uint64_t sid, uint64_t job_id, int timeout_ms)
@@ -273,12 +136,12 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 			  int *fds, size_t nfds)
 {
 	struct npu_resp resp;
-	struct session_entry *s = find_session(cidx, req->session_id);
+	struct inference_session *s = find_session(cidx, req->session_id);
 	if (!s) {
 		init_resp(&resp, NPU_ERR_INVALID_SESSION);
 		goto fail;
 	}
-	struct model_entry *m = &g_models[s->model_idx];
+	struct model_instance *m = s->model;
 	if (req->flags > (req->type == NPU_MSG_SUBMIT ? 1u : 0u)) {
 		init_resp(&resp, NPU_ERR_PROTO);
 		goto fail;
@@ -299,12 +162,12 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 			goto fail;
 		}
 	}
-	struct async_run_ctx *j = calloc(1, sizeof(*j));
+	struct inference_job *j = calloc(1, sizeof(*j));
 	if (!j) {
 		init_resp(&resp, NPU_ERR_NOMEM);
 		goto fail;
 	}
-	j->model_idx = s->model_idx;
+	j->model = m;
 	j->nfds = nfds;
 	for (size_t i = 0; i < nfds; i++)
 		j->fds[i] = fds[i];
@@ -312,19 +175,18 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 	int prio = m->options.effective.priority;
 	int event_fd = -1;
 	uint64_t job_id = 0;
-	pthread_mutex_lock(&g_models_mu);
-	m->active_jobs++;
-	pthread_mutex_unlock(&g_models_mu);
-	int rc = npu_sched_submit(g_sched, cidx, s->id, j->model_idx, prio, run_job_fn,
-				  run_job_cleanup, j, &job_id, req->flags ? &event_fd : NULL);
+	retain_model(m);
+	struct npu_job job = { .run = run_inference, .cleanup = release_inference, .arg = j };
+	int rc = npu_sched_submit(g_sched, cidx, s->owner.id, m->slot, prio, job,
+				  &job_id, req->flags ? &event_fd : NULL);
 	if (rc != NPU_OK) {
-		run_job_cleanup(j);
+		release_inference(j);
 		init_resp(&resp, rc);
 		send_resp(cfd, req->type, &resp, NULL, 0);
 		return;
 	}
 	if (req->type != NPU_MSG_SUBMIT) {
-		reply_wait(cidx, cfd, req->type, s->id, job_id, (int)g_cfg.job_timeout_ms);
+		reply_wait(cidx, cfd, req->type, s->owner.id, job_id, (int)g_cfg.job_timeout_ms);
 		return;
 	}
 	init_resp(&resp, NPU_OK);
@@ -345,27 +207,21 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 {
 	struct npu_resp resp;
 
-	if (req->magic != NPU_PROTO_MAGIC || req->version != NPU_PROTO_VERSION) {
-		for (size_t i = 0; i < nfds; i++)
-			close(fds[i]);
-		init_resp(&resp, NPU_ERR_PROTO);
-		send_resp(cfd, req->type, &resp, NULL, 0);
-		return;
-	}
-	if (req->type == NPU_MSG_GRAPH_OPEN) {
-		graph_handle_open(cidx, cfd, req, fds, nfds);
+	if (req->type == NPU_MSG_DLA_OPEN || req->type == NPU_MSG_GRAPH_COMPILE) {
+		handle_open(cidx, cfd, req, fds, nfds);
 		return;
 	}
 	if (req->type == NPU_MSG_EDMA_RUN) {
 		static pthread_mutex_t edma_mu = PTHREAD_MUTEX_INITIALIZER;
-		uint64_t start = now_us();
-		pthread_mutex_lock(&edma_mu);
-		edma_handle_run(cfd, req, fds, nfds, now_us() - start);
-		pthread_mutex_unlock(&edma_mu);
-		return;
-	}
-	if (req->type == NPU_MSG_OPEN_FD) {
-		handle_open_fd(cidx, cfd, req, fds, nfds);
+		init_resp(&resp, NPU_ERR_FDS);
+		if (nfds == 2) {
+			struct edma_job transfer = { req->edma, fds[0], fds[1] };
+			struct npu_job job = { .run = edma_run, .arg = &transfer };
+			resp.status = npu_job_serial(&edma_mu, job, &resp.profile);
+		}
+		for (size_t i = 0; i < nfds; i++)
+			close(fds[i]);
+		send_resp(cfd, req->type, &resp, NULL, 0);
 		return;
 	}
 	if (req->type == NPU_MSG_SUBMIT || req->type == NPU_MSG_RUN) {
@@ -423,12 +279,12 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 			   req->flags ? -1 : (int)req->alloc_bytes);
 		break;
 	case NPU_MSG_INFO: {
-		struct session_entry *s = find_session(cidx, req->session_id);
+		struct inference_session *s = find_session(cidx, req->session_id);
 		if (!s) {
 			init_resp(&resp, NPU_ERR_INVALID_SESSION);
 		} else {
 			init_resp(&resp, NPU_OK);
-			fill_info(&resp.info, s, &g_models[s->model_idx]);
+			fill_info(&resp.info, s);
 		}
 		send_resp(cfd, req->type, &resp, NULL, 0);
 		break;
@@ -451,7 +307,7 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		break;
 	}
 	case NPU_MSG_CLOSE: {
-		struct session_entry *s = find_session(cidx, req->session_id);
+		struct inference_session *s = find_session(cidx, req->session_id);
 		if (!s) {
 			init_resp(&resp, NPU_ERR_INVALID_SESSION);
 		} else {
@@ -671,7 +527,7 @@ int main(int argc, char **argv)
 			char *end;
 			const char *arg = argv[++i];
 			unsigned long n = strtoul(arg, &end, 10);
-			if (*arg < '0' || *arg > '9' || *end || !n || n > NPU_MAX_COMPILE_MS)
+			if (*arg < '0' || *arg > '9' || *end || !n || n > MAX_JOB_TIMEOUT_MS)
 				return 2;
 			g_cfg.job_timeout_ms = (uint32_t)n;
 		} else if (!strcmp(argv[i], "--workers") && i + 1 < argc) {
@@ -731,7 +587,8 @@ int main(int argc, char **argv)
 	int status = serve(listen_fd, idle_timeout_s);
 	npu_sched_destroy(g_sched);
 	g_sched = NULL;
-	release_all_models();
+	graph_release_all();
+	edma_release_all();
 	close_dmabuf_heap();
 	close(listen_fd);
 	if (sock_path && !lfds)
