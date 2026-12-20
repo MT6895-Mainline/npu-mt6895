@@ -4,30 +4,34 @@ On-demand Linux daemon and C client library for the MediaTek MT6895 (Dimensity 8
 
 ## Documentation
 
-- [Overview & Hardware Notes](docs/OVERVIEW.md) — architecture, memory reclaim, testing, verification baseline, troubleshooting
+- [Overview & Hardware Notes](docs/OVERVIEW.md) — architecture, memory reclaim, testing, troubleshooting
 - [C API Reference](docs/API.md) — core API, options, capability bits, and error codes
+- [MVPU OpenCL 1.2 & Batch](docs/MVPU.md) — kernel rules, limits, batching, example
 - [Hardware EDMA](docs/EDMA.md) — `struct npu_edma_desc`, layouts and stride rules
 - [Dynamic JSON Graph](docs/GRAPH.md) — `npu_open_graph_json`, UINT8 activation requirements
 
 ## Backends
 
-The native glibc daemon loads NeuroPilot 6 libraries from `/opt/mtk-neuropilot/lib` (installed via `npu-neuropilot`) and resolves entry points on the first capability query or when a backend is first used. It creates model instances and EDMA sessions on demand.
+`npud` runs natively under Debian glibc against NeuroPilot 6 (`/opt/mtk-neuropilot/lib`). Because NeuroPilot 6 does not include MT6895 MVPU 1.0, MVPU OpenCL 1.2 is served by an optional, isolated bionic daemon (`mvpud`, launched on demand by `mvpu-mt6895.socket` + `rubens-bionic-run` on `/run/npu-mt6895/mvpu.sock`). `libnpu-mt6895` routes `npu_cl_build` / `npu_cl_run` and merges MVPU capabilities transparently when `mvpud` is enabled.
 
-| Backend | Library | Client API | Status |
+| Backend | Daemon / Library | Client API | Status |
 | --- | --- | --- | --- |
-| `.dla` models | `libneuronusdk_runtime.mtk.so.6` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (native glibc, zero-copy `fd>=0`) |
+| `.dla` models | `npud` / `libneuronusdk_runtime.mtk.so.6` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (native glibc, zero-copy `fd>=0`) |
 | `.tflite` models | — | `npu_open` / `npu_open_fd` | Returns `NPU_ERR_UNSUPPORTED` (precompile with `npu-neuropilot compile`) |
-| JSON dynamic graph | `libneuronusdk_adapter.mtk.so.6` | `npu_open_graph_json` / `npu_run` / `npu_submit` | FP32 arithmetic and UINT8 activations tested (native glibc) |
-| Hardware EDMA | `libapusys_edma.so.3` + `libapu_mdw.so.2` | `npu_edma_run` | COPY, PAD, ROTATE and Bayer conversion tested (native glibc) |
+| MVPU OpenCL 1.2 | `mvpud` (optional) / stock `libmvpu_runtime.so` | `npu_cl_build` / `npu_cl_run` | Isolated bionic daemon, transparent client routing |
+| JSON dynamic graph | `npud` / `libneuronusdk_adapter.mtk.so.6` | `npu_open_graph_json` / `npu_run` / `npu_submit` | FP32 arithmetic and UINT8 activations tested (native glibc) |
+| Hardware EDMA | `npud` / `libapusys_edma.so.3` + `libapu_mdw.so.2` | `npu_edma_run` | COPY, PAD, ROTATE and Bayer conversion tested (native glibc) |
 
 ## Layout
 
 - Applications include `include/npu_mt6895.h`, which imports the public types in `include/npu_types.h`.
-- The client library and daemon share the private packets in `internal/npu_proto.h`.
-- `daemon/npud.c`: CLI args, socket loop, request dispatch
+- The client library and both daemons share the private packets in `internal/npu_proto.h`.
+- `daemon/npud.c`: native glibc daemon CLI args, socket loop, request dispatch
+- `daemon/mvpud.c`: optional standalone bionic MVPU OpenCL daemon (`mvpu-mt6895.socket`)
 - `daemon/ipc.c`: `SOCK_SEQPACKET` + `SCM_RIGHTS`, DMA-BUF helpers and session registry
 - `daemon/scheduler.c`: two inference workers by default, per-instance serialization, priority scheduling, queued cancellation and eventfd notification
 - `daemon/backend_{neuron,graph,edma}.c`: lazy-loaded NeuroPilot 6 backends
+- `daemon/backend_mvpu.c`: stock MVPU OpenCL 1.2 + Batch backend (`mvpud`)
 - `tests/test_unit.c`: scheduler and ABI tests
 - `tests/test_rpc.py` and `tests/mock_neuron.c` exercise the host daemon and client over a real socket with a controlled Neuron test double (Linux, Python 3.8+)
 - `tests/test_npu.c` and `tests/test_backends.c` cover device inference, EDMA and Graph. Use `test-npu /run/npu-mt6895/npu.sock --backends` for EDMA and Graph only.
@@ -36,7 +40,7 @@ Use `npu-cli caps` for per-backend functions, settings, metadata and resource li
 
 ## Build & Test
 
-Requires an arm64 glibc cross compiler (`HOST_CC`). No Android NDK or bionic container is required; install the NeuroPilot 6 runtime libraries into `/opt/mtk-neuropilot/` and `/etc/apusys/mt6895/nhw` with `sudo npu-neuropilot enable`.
+Requires an arm64 glibc cross compiler (`HOST_CC`). No Android NDK is needed for `npud` and the client library; install NeuroPilot 6 into `/opt/mtk-neuropilot/` and `/etc/apusys/mt6895/nhw` with `sudo npu-neuropilot enable`. Set `ANDROID_NDK_HOME` to also build the optional bionic `mvpud` daemon (`make mvpud`).
 
 ```sh
 # Host C11 and C++17 header checks, unit tests and RPC tests

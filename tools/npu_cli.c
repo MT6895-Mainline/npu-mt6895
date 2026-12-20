@@ -128,14 +128,15 @@ int main(int argc, char **argv)
 			goto out;
 		}
 		printf("proto_version=%u\n"
-		       "backends=0x%x (dla=%d tflite=%d graph=%d edma=%d)\n"
-		       "flags=0x%x (dmabuf_direct=%d async_sched=%d open_fd=%d multi_opts=%d)\n"
-		       "mdla_cores=%u max_io=%u "
+		       "backends=0x%x (dla=%d tflite=%d mvpu_cl=%d graph=%d edma=%d)\n"
+		       "flags=0x%x (dmabuf_direct=%d async_sched=%d open_fd=%d multi_opts=%d mvpu_batch=%d)\n"
+		       "mdla_cores=%u mvpu_cores=%u max_wg_size=%u max_io=%u "
 		       "max_models=%u max_sessions=%u max_jobs=%u max_workers=%u\n",
 		       c.proto_version,
 		       c.backends,
 		       !!(c.backends & NPU_BACKEND_DLA),
 		       !!(c.backends & NPU_BACKEND_TFLITE),
+		       !!(c.backends & NPU_BACKEND_MVPU_CL),
 		       !!(c.backends & NPU_BACKEND_GRAPH),
 		       !!(c.backends & NPU_BACKEND_EDMA),
 		       c.flags,
@@ -143,11 +144,13 @@ int main(int argc, char **argv)
 		       !!(c.flags & NPU_CAP_ASYNC_SCHED),
 		       !!(c.flags & NPU_CAP_OPEN_FD),
 		       !!(c.flags & NPU_CAP_MULTI_OPTS_CACHE),
-		       c.mdla_cores, c.max_io,
+		       !!(c.flags & NPU_CAP_MVPU_BATCH),
+		       c.mdla_cores, c.mvpu_cores, c.max_wg_size, c.max_io,
 		       c.max_models, c.max_sessions, c.max_jobs, c.max_workers);
 		print_caps("dla", &c.dla);
 		print_caps("tflite", &c.tflite);
 		print_caps("graph", &c.graph);
+		print_caps("mvpu", &c.mvpu);
 		print_caps("edma", &c.edma);
 		rc = 0;
 		goto out;

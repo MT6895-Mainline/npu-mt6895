@@ -1,0 +1,11 @@
+[Unit]
+Description=MT6895 MVPU OpenCL 1.2 daemon (on-demand, stock bionic)
+Requires=mvpu-mt6895.socket
+After=mvpu-mt6895.socket rubens-vendor-firmware.service
+
+[Service]
+ExecStart=/mnt/sysmod/glue/libexec/npu-mt6895/run-mvpud --idle-timeout 30
+PrivateMounts=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+LimitCORE=0

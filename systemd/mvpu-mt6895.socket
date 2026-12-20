@@ -1,0 +1,12 @@
+[Unit]
+Description=MT6895 MVPU OpenCL 1.2 runtime socket (optional stock bionic)
+
+[Socket]
+ListenSequentialPacket=/run/npu-mt6895/mvpu.sock
+SocketGroup=video
+SocketMode=0660
+Backlog=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

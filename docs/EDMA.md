@@ -1,6 +1,6 @@
 # Hardware EDMA on MT6895
 
-`npud` uses the MediaTek descriptor generators in `libapusys_edma.so` and submits EDMA jobs through `libapu_mdw.so`. The public call is synchronous.
+`npud` uses the MediaTek descriptor generators in `libapusys_edma.so.3` and submits EDMA jobs through `libapu_mdw.so.2` (falling back to `libapu_mdw.so`). The public call is synchronous.
 
 ```c
 int npu_edma_run(npu_ctx *ctx, int src_fd, int dst_fd,

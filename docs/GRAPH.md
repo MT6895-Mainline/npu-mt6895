@@ -1,6 +1,6 @@
 # Dynamic JSON graphs on MT6895
 
-The daemon parses one JSON subgraph and compiles it with the Neuron C API in `libneuron_adapter_mgvi.so`. The client passes JSON text to `npu_open_graph_json()`. The maximum length is 2 MiB.
+The daemon parses one JSON subgraph and compiles it with the Neuron C API in `libneuronusdk_adapter.mtk.so.6`. The client passes JSON text to `npu_open_graph_json()`. The maximum length is 2 MiB.
 
 ## Activation types on Redmi K50
 

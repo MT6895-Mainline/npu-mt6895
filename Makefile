@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Build npud, client library, CLI tools and tests for Debian arm64 glibc (NeuroPilot 6).
+# Build npud (native Debian arm64 glibc, NeuroPilot 6), optional mvpud (Android
+# bionic arm64, stock libmvpu_runtime.so), client library, CLI tools and tests.
 
 BUILD_DIR ?= $(CURDIR)/build
 HOST_CC   ?= $(if $(wildcard ../../workspace/build/vaapi-cc),$(CURDIR)/../../workspace/build/vaapi-cc,aarch64-linux-gnu-gcc)
@@ -7,13 +8,18 @@ CFLAGS    := -std=c11 -O2 -Wall -Wextra -Werror -Iinclude
 PUBLIC_HEADERS := include/npu_mt6895.h include/npu_types.h
 IPC_HEADERS := internal/npu_proto.h include/npu_types.h
 
-.PHONY: all client daemon test test-headers clean
+ANDROID_NDK_HOME ?= $(firstword $(wildcard $(HOME)/Android/Sdk/ndk/* /opt/android-ndk*))
+NDK_CC ?= $(ANDROID_NDK_HOME)/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang
+
+.PHONY: all client daemon mvpud test test-headers clean
 
 all: client daemon
 
 client: $(BUILD_DIR)/libnpu-mt6895.so $(BUILD_DIR)/libnpu-mt6895.a $(BUILD_DIR)/npu-cli $(BUILD_DIR)/test-npu
 
 daemon: $(BUILD_DIR)/npud
+
+mvpud: $(BUILD_DIR)/mvpud
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -38,6 +44,12 @@ DAEMON_SRCS := daemon/npud.c daemon/ipc.c daemon/scheduler.c daemon/backend_neur
 
 $(BUILD_DIR)/npud: $(DAEMON_SRCS) daemon/npud_internal.h daemon/scheduler.h $(IPC_HEADERS) | $(BUILD_DIR)
 	$(HOST_CC) $(CFLAGS) -Iinternal -D_FORTIFY_SOURCE=2 -pthread -Wl,--export-dynamic $(DAEMON_SRCS) -ldl -o $@
+
+MVPUD_SRCS := daemon/mvpud.c daemon/backend_mvpu.c
+
+$(BUILD_DIR)/mvpud: $(MVPUD_SRCS) daemon/npud_internal.h $(IPC_HEADERS) | $(BUILD_DIR)
+	@test -x "$(NDK_CC)" || { echo "Set ANDROID_NDK_HOME to an Android NDK." >&2; exit 1; }
+	$(NDK_CC) $(CFLAGS) -Iinternal -D_FORTIFY_SOURCE=2 -Wl,--export-dynamic $(MVPUD_SRCS) -ldl -o $@
 
 test-headers: $(PUBLIC_HEADERS) tests/test_headers.c
 	cc $(CFLAGS) -fsyntax-only tests/test_headers.c

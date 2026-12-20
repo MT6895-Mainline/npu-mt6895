@@ -63,18 +63,24 @@ struct model_entry {
 
 struct session_entry {
 	bool     in_use;
+	bool     is_cl;
 	int      client_idx;
 	uint64_t id;
 	size_t   model_idx;
+	/* MVPU OpenCL resources (mvpud only) */
+	void    *cl_prog;
+	void    *cl_kern;
 };
 
 struct npud_config {
 	const char  *dma_heap;
 	const char  *runtime_lib;
+	const char  *mvpu_lib;
 	const char  *graph_lib;
 	const char  *edma_lib;
 	unsigned int workers;
 	uint32_t job_timeout_ms;
+	bool         enable_mvpu;
 	bool         force_copy;
 };
 
@@ -145,6 +151,15 @@ int graph_run_model(struct model_entry *m, const int *fds, size_t nfds,
 		    struct npu_profile *profile);
 void graph_release_model(struct model_entry *m);
 void graph_release_all(void);
+
+/* Backend: MVPU OpenCL 1.2 + Batch (mvpud only) */
+struct npu_backend_caps mvpu_caps(uint32_t *max_wg_size);
+void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
+			  int *fds, size_t nfds);
+void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
+			int *fds, size_t nfds, uint64_t queue_us);
+void mvpu_release_session(struct session_entry *s);
+void mvpu_release_all(void);
 
 /* Backend: Hardware EDMA (libapusys_edma.so) */
 void edma_handle_run(int cfd, const struct npu_req *req, int *fds, size_t nfds, uint64_t queue_us);

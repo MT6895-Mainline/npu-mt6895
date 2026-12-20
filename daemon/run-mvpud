@@ -1,0 +1,31 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Launch bionic mvpud inside a zero-copy private namespace via rubens-bionic-run.
+set -euo pipefail
+dir=$(dirname "$(realpath "$0")")
+bionic_run=${RUBENS_BIONIC_RUN:-/mnt/sysmod/glue/scripts/rubens-bionic-run}
+[[ -x $bionic_run ]] || { echo "Missing $bionic_run" >&2; exit 1; }
+
+mvpu_libs=(
+    libapu_mdw.so libapu_mdw_batch.so
+    libged.so libgralloc_extra.so
+    libmvpu_runtime.so libmvpu_runtime_pub.so
+    libmvpu_config_data.so libmvpu_config.so
+    libmvpu_engine.so libmvpu_engine_pub.so
+    libmvpu_pattern.so libmvpu_pattern_pub.so
+    libmvpuop_mtk_cv.so libmvpuop_mtk_nn.so
+    libmvpu_cic_ci_compiler.so libmvpu_clc_cl_compiler.so
+    libmvpu_clc_mvpu_debuginfo.so libmvpu_clc_mvpu_elf.so
+    libmvpu_clc_mvpu_utility.so libmvpu_clc_vpu_isa.so
+    libion_mtk.so libion_ulit.so libladder.so
+)
+
+args=()
+for lib in "${mvpu_libs[@]}"; do
+    if [[ -e /run/rubens-vendor/lib64/$lib ]]; then
+        args+=(--vendor-lib "$lib")
+    fi
+done
+args+=(--dev apusys --dev dma_heap)
+
+exec "$bionic_run" "${args[@]}" -- "$dir/mvpud" "$@"

@@ -62,6 +62,14 @@ int npu_wait(npu_session *sess, uint64_t job_id, int timeout_ms,
  * A running job returns NPU_ERR_BUSY and a finished job NPU_ERR_ALREADY_DONE. */
 int npu_cancel(npu_session *sess, uint64_t job_id);
 
+/* Compile an OpenCL 1.2 kernel for MVPU (transparently routed to mvpud). */
+npu_session *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *source);
+
+/* Each buffer argument needs a nonzero byte length and a byte offset.
+ * Buffer arguments precede trailing 32-bit scalar arguments. */
+int npu_cl_run(npu_session *sess, const struct npu_cl_launch_desc *desc,
+	       struct npu_profile *profile);
+
 /* Execute a hardware EDMA operation (libapusys_edma.so.3). */
 int npu_edma_run(npu_ctx *ctx, int src_fd, int dst_fd,
 		 const struct npu_edma_desc *desc, struct npu_profile *profile);

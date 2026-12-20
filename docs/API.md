@@ -100,7 +100,7 @@ Pass NULL for backend defaults. Otherwise zero-initialize the structure and set 
 | `warmup_runs` | 0 through 32 warmup executions |
 | `exec_timeout_ms` / `compile_timeout_ms` | Up to 60,000 ms for execution and 300,000 ms for compilation. Zero leaves the vendor default. TFLite converts milliseconds to nanoseconds. |
 | `max_partitions` | 0 through 1024 delegated partitions |
-| `cache_dir[128]` | Empty or `NPU_CACHE_DIR` (`/tmp/npu-mt6895` in the private bionic root). The daemon requires a private directory it owns and rejects symlinks. |
+| `cache_dir[128]` | Empty or `NPU_CACHE_DIR` (`/tmp/npu-mt6895`). The daemon requires a private directory it owns and rejects symlinks. |
 | `compile_opts[128]` | Optional compiler option string |
 
 ### Checking applied settings
