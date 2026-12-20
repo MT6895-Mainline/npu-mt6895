@@ -2,15 +2,18 @@
 # SPDX-License-Identifier: MIT
 """Install, update, and run MediaTek NeuroPilot 6 + MDW v2 + ONNX Runtime EP (MT6895)."""
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import ctypes.util
 import datetime as dt
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 GH_PROXY = "https://gh-proxy.com/"
 USE_PROXY = False
@@ -22,29 +25,31 @@ WRAPPER_DIR = Path("/usr/local/bin")
 WRAPPERS = ("ncc-tflite", "neuronrt")
 WRAPPER_TAG = "# NPU-NEUROPILOT-WRAPPER"
 
+# Non-cone patterns keep unrelated top-level firmware and Python packages out
+# of the partial clone. Git fetches the selected blobs during checkout.
 SOURCES = {
     "prebuilts": (
         "scarthgap",
-        ("neuron/6", "mdw/android13", "LICENSE"),
+        ("/neuron/6/usr/", "/mdw/android13/usr/", "/LICENSE"),
         (
-            "https://github.com/external-mirrors/mediatek-aiot-rity-mtk-neuropilot-prebuilts.git",
             "https://gitlab.com/mediatek/aiot/rity/mtk-neuropilot-prebuilts.git",
+            "https://github.com/external-mirrors/mediatek-aiot-rity-mtk-neuropilot-prebuilts.git",
         ),
     ),
     "firmware": (
         "mt8188",
-        ("nhw",),
+        ("/nhw",),
         (
-            "https://github.com/external-mirrors/mediatek-aiot-bsp-mtk-apusys-firmware.git",
             "https://gitlab.com/mediatek/aiot/bsp/mtk-apusys-firmware.git",
+            "https://github.com/external-mirrors/mediatek-aiot-bsp-mtk-apusys-firmware.git",
         ),
     ),
     "onnxrt": (
         "v1.26.0",
-        ("ort_w_ep/usr/lib", "LICENSE"),
+        ("/ort_w_ep/usr/lib/lib*.so*", "/LICENSE"),
         (
-            "https://github.com/external-mirrors/mediatek-aiot-rity-onnxruntime-prebuilt.git",
             "https://gitlab.com/mediatek/aiot/rity/onnxruntime-prebuilt.git",
+            "https://github.com/external-mirrors/mediatek-aiot-rity-onnxruntime-prebuilt.git",
         ),
     ),
 }
@@ -56,8 +61,15 @@ COMPAT_SYMLINKS = {
 }
 
 
-def proxied(url):
-    return GH_PROXY + url if USE_PROXY and url.startswith("https://github.com/") else url
+def source_urls(urls):
+    """Yield the repository recorded in state.json and the URL passed to Git."""
+    gitlab, github = urls
+    if USE_PROXY:
+        yield github, GH_PROXY + github
+        yield gitlab, gitlab
+    else:
+        yield gitlab, gitlab
+        yield github, github
 
 
 def require_root():
@@ -94,34 +106,79 @@ def git_remote_head(name):
     branch, _, urls = SOURCES[name]
     ref = f"refs/heads/{branch}"
     errs = []
-    for url in urls:
-        res = subprocess.run(["git", "ls-remote", proxied(url), ref], capture_output=True, text=True)
+    for repo, url in source_urls(urls):
+        res = subprocess.run(["git", "ls-remote", url, ref], capture_output=True, text=True)
         if res.returncode == 0:
             for line in res.stdout.splitlines():
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] == ref:
-                    return url, parts[0]
+                    return repo, parts[0]
         errs.append(url)
     raise RuntimeError(f"failed to resolve {name} ({branch}) from {', '.join(errs)}")
 
 
 def sparse_fetch(name, dest):
     branch, paths, urls = SOURCES[name]
-    for url in urls:
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_HTTP_LOW_SPEED_LIMIT="1024",
+               GIT_HTTP_LOW_SPEED_TIME="30")
+    start = time.monotonic()
+    for repo, url in source_urls(urls):
+        print(f"Fetching {name} ({branch}) from {url.split('/')[2]}...", flush=True)
         if dest.exists():
             shutil.rmtree(dest)
         dest.mkdir(parents=True)
         try:
-            subprocess.run(["git", "clone", "--depth", "1", "--branch", branch, "--filter=blob:none",
-                            "--no-checkout", proxied(url), str(dest)], check=True)
-            subprocess.run(["git", "-C", str(dest), "sparse-checkout", "init", "--cone"], check=True)
-            subprocess.run(["git", "-C", str(dest), "sparse-checkout", "set", *paths], check=True)
-            subprocess.run(["git", "-C", str(dest), "checkout"], check=True)
-            sha = subprocess.check_output(["git", "-C", str(dest), "rev-parse", "HEAD"], text=True).strip()
-            return url, sha
-        except subprocess.CalledProcessError:
+            subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--branch", branch,
+                            "--filter=blob:none", "--no-checkout", url, str(dest)], check=True, env=env)
+            git = ["git", "-C", str(dest)]
+            subprocess.run([*git, "sparse-checkout", "set", "--no-cone", *paths], check=True)
+            # Reconnect once on a slow transfer. Allow the second attempt to
+            # finish even on a consistently slow link.
+            checkout = [*git, "checkout", "--quiet"]
+            fast = dict(env, GIT_HTTP_LOW_SPEED_LIMIT=str(80 * 1024), GIT_HTTP_LOW_SPEED_TIME="12")
+            try:
+                subprocess.run(checkout, env=fast, check=True, stderr=subprocess.PIPE)
+            except subprocess.CalledProcessError as exc:
+                if exc.returncode in (-signal.SIGINT, 128 + signal.SIGINT):
+                    raise KeyboardInterrupt
+                print(f"{name} download failed or stalled. Retrying...", file=sys.stderr, flush=True)
+                subprocess.run(checkout, env=env, check=True)
+            sha = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            print(f"Fetched {name} in {time.monotonic() - start:.1f}s.", flush=True)
+            return repo, sha
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode in (-signal.SIGINT, 128 + signal.SIGINT):
+                raise KeyboardInterrupt
             continue
     raise RuntimeError(f"failed to fetch {name} ({branch}) from any source")
+
+
+def pack_size(dest):
+    size = 0
+    for path in (dest / ".git/objects/pack").glob("*"):
+        try:
+            size += path.stat().st_size
+        except FileNotFoundError:
+            pass  # Git renames temporary packs as downloads finish.
+    return size
+
+
+def fetch_sources(root):
+    dirs = {name: root / name for name in SOURCES}
+    fetched = {}
+    with ThreadPoolExecutor(max_workers=len(dirs)) as pool:
+        jobs = {pool.submit(sparse_fetch, name, dest): name for name, dest in dirs.items()}
+        pending = set(jobs)
+        while pending:
+            done, pending = wait(pending, timeout=5, return_when=FIRST_COMPLETED)
+            for job in done:
+                name = jobs[job]
+                url, sha = job.result()
+                fetched[name] = {"repo": url, "branch": SOURCES[name][0], "commit": sha}
+            if not done:
+                for name in sorted(jobs[job] for job in pending):
+                    print(f"{name} received {pack_size(dirs[name]) / 2**20:.2f} MiB", flush=True)
+    return dirs, fetched
 
 
 def copy_contents(src, dst, mode=None, skip_prefix=None):
@@ -141,10 +198,28 @@ def copy_contents(src, dst, mode=None, skip_prefix=None):
                 os.chmod(target, mode)
 
 
+def install_compat_symlinks(lib):
+    # Prefer the aliases shipped with MDW, including links to newer versions.
+    for name, target in COMPAT_SYMLINKS.items():
+        alias = lib / name
+        if alias.exists() or not (lib / target).is_file():
+            continue
+        if alias.is_symlink():
+            alias.unlink()  # Dangling link with a usable fallback.
+        alias.symlink_to(target)
+
+
 def lib_env():
     env = os.environ.copy()
     env["LD_LIBRARY_PATH"] = f"{INSTALL_DIR}/lib" + (f":{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else "")
     return env
+
+
+def supports_mdla3():
+    # ncc-tflite 6.3.3 lists available targets on stderr even on success.
+    check = subprocess.run([str(INSTALL_DIR / "bin/ncc-tflite"), "--arch=?"], env=lib_env(),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return check.returncode == 0 and "mdla3.0" in check.stdout
 
 
 def manage_wrappers(install=True):
@@ -171,27 +246,23 @@ def do_install(accept_license=False):
         sys.exit(f"error: missing deps ({pkgs}). Run: sudo apt-get install --no-install-recommends {pkgs}")
     if not accept_license:
         print("Fetches NeuroPilot 6 (neuron/6 + mdw/android13), mt8188/nhw, and ONNX Runtime 1.26.0 EP")
-        print(f"Source: GitHub external-mirrors (fallback: MediaTek GitLab){f' via {GH_PROXY}' if USE_PROXY else ''}")
+        if USE_PROXY:
+            print(f"Using GitHub mirrors via {GH_PROXY} with MediaTek GitLab as fallback.")
+        else:
+            print("Using MediaTek GitLab directly with GitHub mirrors as fallback.")
         print("Proprietary MediaTek AIoT SLA v1 applies; LICENSE is kept in /opt/mtk-neuropilot/LICENSE.")
         if not confirm("Accept MediaTek AIoT SLA v1 and install (~134 MiB installed)?", default=False):
             return 1
 
     staging, backup = Path(f"{INSTALL_DIR}.new"), Path(f"{INSTALL_DIR}.old")
     with tempfile.TemporaryDirectory(prefix="npu-neuropilot-") as tmp:
-        fetched = {}
-        dirs = {}
-        for name in SOURCES:
-            print(f"Fetching {name} ({SOURCES[name][0]})...")
-            dirs[name] = Path(tmp) / name
-            url, sha = sparse_fetch(name, dirs[name])
-            fetched[name] = {"repo": url, "branch": SOURCES[name][0], "commit": sha}
+        dirs, fetched = fetch_sources(Path(tmp))
 
         shutil.rmtree(staging, ignore_errors=True)
         copy_contents(dirs["prebuilts"] / "neuron/6/usr/lib64", staging / "lib")
         copy_contents(dirs["prebuilts"] / "mdw/android13/usr/lib64", staging / "lib")
         copy_contents(dirs["onnxrt"] / "ort_w_ep/usr/lib", staging / "lib", skip_prefix="python")
-        for link, target in COMPAT_SYMLINKS.items():
-            os.symlink(target, staging / "lib" / link)
+        install_compat_symlinks(staging / "lib")
         copy_contents(dirs["prebuilts"] / "neuron/6/usr/sbin", staging / "bin", mode=0o755)
         copy_contents(dirs["prebuilts"] / "mdw/android13/usr/sbin", staging / "bin", mode=0o755)
         copy_contents(dirs["prebuilts"] / "neuron/6/usr/include", staging / "include")
@@ -224,8 +295,7 @@ def do_install(accept_license=False):
         }
         STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
 
-    check = subprocess.run([str(INSTALL_DIR / "bin/ncc-tflite"), "--arch=?"], env=lib_env(), capture_output=True, text=True)
-    print(f"Installed to {INSTALL_DIR} (mdla3.0 sanity: {'OK' if 'mdla3.0' in check.stdout else 'FAILED'})")
+    print(f"Installed to {INSTALL_DIR} (mdla3.0 sanity: {'OK' if supports_mdla3() else 'FAILED'})")
     return 0
 
 
@@ -293,7 +363,11 @@ def main():
     USE_PROXY = any(a in ("-p", "--proxy") for a in argv)
     argv = [a for a in argv if a not in ("-p", "--proxy")]
 
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Downloads and update checks use MediaTek GitLab first. "
+               f"Use -p or --proxy to try GitHub mirrors via {GH_PROXY} first.",
+    )
     sub = p.add_subparsers(dest="cmd")
     pe = sub.add_parser("enable", help="install NeuroPilot 6 + MDW v2 + mt8188 nhw + ONNX Runtime EP")
     pe.add_argument("--accept-license", action="store_true")
@@ -355,4 +429,7 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

@@ -1,5 +1,20 @@
 # MT6895 NPU (APUSYS) Overview
 
+## Install NeuroPilot 6
+
+MediaTek distributes its proprietary runtime separately. Run the [installer](../tools/npu-neuropilot) on the target device with internet access and review the license when prompted.
+
+```sh
+sudo npu-neuropilot enable  # Direct from MediaTek GitLab by default
+# To try the GitHub mirrors through gh-proxy.com first, use
+# sudo npu-neuropilot enable -p
+npu-cli caps
+```
+
+Look for `dla=1`, `graph=1` and `edma=1`. The optional MVPU service controls `mvpu_cl` separately.
+
+## Hardware
+
 Redmi K50 (`rubens` / Dimensity 8100 / MT6895) integrates the 5th-gen NPU 580: **MDLA 3.0 × 2** and **MVPU × 1**. The Linux driver (`mtk-apusys.ko`) and unified `npu-mt6895` runtime expose MDLA 3.0, JSON dynamic graphs and EDMA to normal Debian glibc applications over a `video`-group Unix socket using the native **NeuroPilot 6** stack (`/opt/mtk-neuropilot/lib`).
 
 (MT6895 MVPU 1.0 is not shipped in NeuroPilot 6. It is provided by an optional, isolated bionic daemon `mvpud` on `/run/npu-mt6895/mvpu.sock` using the stock `libmvpu_runtime.so` stack, activated on demand by `mvpu-mt6895.socket` and transparently routed by `libnpu-mt6895`.)

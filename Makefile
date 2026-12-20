@@ -65,6 +65,7 @@ test-headers: $(PUBLIC_HEADERS) tests/test_headers.c
 test: test-headers $(BUILD_DIR)/test-unit $(BUILD_DIR)/test-npud $(BUILD_DIR)/test-mvpud \
       $(BUILD_DIR)/test-client.so $(BUILD_DIR)/mock-neuron.so $(BUILD_DIR)/mock-neuron_v6.so $(BUILD_DIR)/mock-mvpu.so
 	$(BUILD_DIR)/test-unit
+	python3 tests/test_installer.py
 	timeout 20s python3 tests/test_rpc.py "$(BUILD_DIR)"
 
 $(BUILD_DIR)/test-npud: $(DAEMON_SRCS) $(DAEMON_HEADERS) | $(BUILD_DIR)

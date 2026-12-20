@@ -2,6 +2,17 @@
 
 On-demand Linux daemon and C client library for the MediaTek MT6895 (Dimensity 8100 / NPU 580) APUSYS stack. Exposes `/dev/apusys` over a `video`-group `SOCK_SEQPACKET` socket (`/run/npu-mt6895/npu.sock`) so Debian glibc applications can run NPU workloads without `sudo`, Android `.so` files, or direct device access.
 
+## Install NeuroPilot 6
+
+MediaTek distributes its proprietary runtime separately. Run the [installer](tools/npu-neuropilot) on the target device with internet access and review the license when prompted.
+
+```sh
+sudo npu-neuropilot enable
+npu-cli caps
+```
+
+Look for `dla=1`, `graph=1` and `edma=1`. The optional MVPU service controls `mvpu_cl` separately.
+
 ## Documentation
 
 - [Overview & Hardware Notes](docs/OVERVIEW.md) — architecture, memory reclaim, testing, troubleshooting
@@ -70,12 +81,14 @@ npu-cli run <model_path> [--low-latency] \
 
 ## NeuroPilot 6 Runtime (`npu-neuropilot`)
 
-`tools/npu-neuropilot` is the required installer/updater for the native aarch64 glibc **Neuron 6** (`neuron/6`, `ncc-tflite 6.3.3`) + **APUSYS MDW v2** (`mdw/android13`) + **`mt8188/nhw`** stack fetched directly from MediaTek's official GitLab repositories into `/opt/mtk-neuropilot/` and `/etc/apusys/mt6895/nhw`. It keeps proprietary MediaTek binaries out of distro images.
+[`npu-neuropilot`](tools/npu-neuropilot) installs Neuron 6 (`neuron/6`, `ncc-tflite 6.3.3`), APUSYS MDW v2 (`mdw/android13`) and the ONNX Runtime execution provider under `/opt/mtk-neuropilot/`. It also copies `mt8188/nhw` to `/etc/apusys/mt6895/nhw`. This keeps proprietary MediaTek binaries out of distro images.
+
+`enable`, `check` and `update` connect directly to MediaTek GitLab first and fall back to GitHub mirrors on failure. With `-p` or `--proxy`, they try the GitHub mirrors through `gh-proxy.com` first and fall back to direct GitLab access.
 
 ```sh
 sudo npu-neuropilot            # interactive menu (enable / check / update / status / disable)
-sudo npu-neuropilot enable     # sparse fetch neuron/6 + mdw/android13 + mt8188/nhw (~101 MiB)
-npu-neuropilot check           # check upstream scarthgap / mt8188 commits (exit 10 = update)
+sudo npu-neuropilot enable     # install from MediaTek GitLab by default
+npu-neuropilot check           # check all three repositories (exit 10 = update)
 sudo npu-neuropilot update     # atomic update to latest upstream commits
 sudo npu-neuropilot compile in.tflite out.dla   # --arch=mdla3.0 --num-mdla=2 --relax-fp32 --opt-bw --l1-size-kb=2048
 npu-neuropilot run out.dla -i in.bin -o out.bin -c 20 -b 100
