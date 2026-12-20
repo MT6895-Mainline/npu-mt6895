@@ -1,53 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
-# Launch npud inside a zero-copy bionic namespace via rubens-bionic-run.
+# Launch native aarch64 glibc npud against NeuroPilot 6 (/opt/mtk-neuropilot).
 set -euo pipefail
 dir=$(dirname "$(realpath "$0")")
-bionic_run=${RUBENS_BIONIC_RUN:-/mnt/sysmod/glue/scripts/rubens-bionic-run}
-[[ -x $bionic_run ]] || { echo "Missing $bionic_run" >&2; exit 1; }
-
-default_libs="libapu_mdw.so libapu_mdw_batch.so libapusys_edma.so mt6895/libneuron_runtime.5.so libneuron_graph_delegate.mtk.so vendor.mediatek.hardware.apuware.utils@2.0.so libcmdl.so libged.so libgralloc_extra.so"
-tflite_libs=(
-    # The TFLite Neuron delegate loads this adapter dynamically.
-    libneuron_adapter_mgvi.so
-    libtflite_mtk.so libflatbuffers-cpp.so libruy.so libtextclassifier_hash.so
-)
-mvpu_libs=(
-    libmvpu_runtime.so libmvpu_runtime_pub.so
-    libmvpu_config_data.so libmvpu_config.so
-    libmvpu_engine.so libmvpu_engine_pub.so
-    libmvpu_pattern.so libmvpu_pattern_pub.so
-    libmvpuop_mtk_cv.so libmvpuop_mtk_nn.so
-    libmvpu_cic_ci_compiler.so libmvpu_clc_cl_compiler.so
-    libmvpu_clc_mvpu_debuginfo.so libmvpu_clc_mvpu_elf.so
-    libmvpu_clc_mvpu_utility.so libmvpu_clc_vpu_isa.so
-    libion_mtk.so libion_ulit.so libladder.so
-)
-read -ra vendor_libs <<< "${NPU_VENDOR_LIBS:-$default_libs}"
-
-args=()
-for lib in "${vendor_libs[@]}"; do
-    if [[ -e /run/rubens-vendor/lib64/$lib ]]; then
-        args+=(--vendor-lib "$lib")
-    fi
-done
-if [[ -z ${NPU_VENDOR_LIBS:-} ]]; then
-    for lib in "${tflite_libs[@]}"; do
-        if [[ -e /run/rubens-vendor/lib64/$lib ]]; then
-            args+=(--vendor-lib "$lib")
-        fi
-    done
-    if [[ ! -e /run/rubens-vendor/lib64/libapuwareutils_v2.mtk.so && -f $dir/libapuwareutils_v2.mtk.so ]]; then
-        args+=(--bind "$dir/libapuwareutils_v2.mtk.so:/vendor/lib64/libapuwareutils_v2.mtk.so:ro")
-    fi
-    if [[ ${NPU_ENABLE_MVPU:-1} == 1 ]]; then
-        for lib in "${mvpu_libs[@]}"; do
-            if [[ -e /run/rubens-vendor/lib64/$lib ]]; then
-                args+=(--vendor-lib "$lib")
-            fi
-        done
-    fi
+np_dir=${NPU_NEUROPILOT_DIR:-/opt/mtk-neuropilot}
+if [[ -d $np_dir/lib ]]; then
+    export LD_LIBRARY_PATH="$np_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
-args+=(--dev apusys --dev dma_heap)
-
-exec "$bionic_run" "${args[@]}" -- "$dir/npud" "$@"
+exec "$dir/npud" "$@"

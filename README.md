@@ -6,21 +6,19 @@ On-demand Linux daemon and C client library for the MediaTek MT6895 (Dimensity 8
 
 - [Overview & Hardware Notes](docs/OVERVIEW.md) — architecture, memory reclaim, testing, verification baseline, troubleshooting
 - [C API Reference](docs/API.md) — core API, options, capability bits, and error codes
-- [MVPU OpenCL 1.2 & Batch](docs/MVPU.md) — kernel rules, limits, batching, example
 - [Hardware EDMA](docs/EDMA.md) — `struct npu_edma_desc`, layouts and stride rules
 - [Dynamic JSON Graph](docs/GRAPH.md) — `npu_open_graph_json`, UINT8 activation requirements
 
 ## Backends
 
-The launcher mounts vendor libraries read-only. The bionic daemon resolves entry points on the first capability query or when a backend is first used. It creates model instances, OpenCL contexts and EDMA sessions on demand.
+The native glibc daemon loads NeuroPilot 6 libraries from `/opt/mtk-neuropilot/lib` (installed via `npu-neuropilot`) and resolves entry points on the first capability query or when a backend is first used. It creates model instances and EDMA sessions on demand.
 
-| Backend | Vendor library | Client API | Status |
+| Backend | Library | Client API | Status |
 | --- | --- | --- | --- |
-| `.dla` models | `libneuron_runtime.5.so` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (zero-copy `fd>=0`) |
-| `.tflite` models | `libtflite_mtk.so` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Direct DMA-BUF import for fully delegated FP32 and UINT8 models, deep fusion, low latency, disk cache |
-| MVPU OpenCL 1.2 | `libmvpu_runtime.so` | `npu_cl_build` / `npu_cl_run` | DMA-BUF import, byte ranges and native `clCreateBatchMTK` |
-| JSON dynamic graph | `libneuron_adapter_mgvi.so` | `npu_open_graph_json` / `npu_run` / `npu_submit` | FP32 arithmetic and UINT8 activations tested |
-| Hardware EDMA | `libapusys_edma.so` | `npu_edma_run` | COPY, PAD, ROTATE and Bayer conversion tested |
+| `.dla` models | `libneuronusdk_runtime.mtk.so.6` | `npu_open` / `npu_open_fd` / `npu_run` / `npu_submit` | Working (native glibc, zero-copy `fd>=0`) |
+| `.tflite` models | — | `npu_open` / `npu_open_fd` | Returns `NPU_ERR_UNSUPPORTED` (precompile with `npu-neuropilot compile`) |
+| JSON dynamic graph | `libneuronusdk_adapter.mtk.so.6` | `npu_open_graph_json` / `npu_run` / `npu_submit` | FP32 arithmetic and UINT8 activations tested (native glibc) |
+| Hardware EDMA | `libapusys_edma.so.3` + `libapu_mdw.so.2` | `npu_edma_run` | COPY, PAD, ROTATE and Bayer conversion tested (native glibc) |
 
 ## Layout
 
@@ -29,8 +27,7 @@ The launcher mounts vendor libraries read-only. The bionic daemon resolves entry
 - `daemon/npud.c`: CLI args, socket loop, request dispatch
 - `daemon/ipc.c`: `SOCK_SEQPACKET` + `SCM_RIGHTS`, DMA-BUF helpers and session registry
 - `daemon/scheduler.c`: two inference workers by default, per-instance serialization, priority scheduling, queued cancellation and eventfd notification
-- `daemon/backend_{neuron,tflite,mvpu,graph,edma}.c`: lazy-loaded vendor backends
-- `daemon/apuware_stub.c`: minimal `libapuwareutils_v2.mtk.so` shim for `.tflite` outside Android
+- `daemon/backend_{neuron,graph,edma}.c`: lazy-loaded NeuroPilot 6 backends
 - `tests/test_unit.c`: scheduler and ABI tests
 - `tests/test_rpc.py` and `tests/mock_neuron.c` exercise the host daemon and client over a real socket with a controlled Neuron test double (Linux, Python 3.8+)
 - `tests/test_npu.c` and `tests/test_backends.c` cover device inference, EDMA and Graph. Use `test-npu /run/npu-mt6895/npu.sock --backends` for EDMA and Graph only.
@@ -39,7 +36,7 @@ Use `npu-cli caps` for per-backend functions, settings, metadata and resource li
 
 ## Build & Test
 
-Requires an arm64 glibc cross compiler (`HOST_CC`) and an Android NDK (`ANDROID_NDK_HOME`, auto-detected under `~/Android/Sdk/ndk/*` and `/opt/android-ndk*`).
+Requires an arm64 glibc cross compiler (`HOST_CC`). No Android NDK or bionic container is required; install the NeuroPilot 6 runtime libraries into `/opt/mtk-neuropilot/` and `/etc/apusys/mt6895/nhw` with `sudo npu-neuropilot enable`.
 
 ```sh
 # Host C11 and C++17 header checks, unit tests and RPC tests
@@ -61,6 +58,22 @@ npu-cli run <model_path> [--deep-fusion] [--low-latency] [--no-fp16] [--disallow
     [--priority low|medium|high] [--boost 1..100] [--warmup N] [--cache-dir /tmp/npu-mt6895] \
     [--async] --zeros | <in0.bin> ...
 ```
+
+## NeuroPilot 6 Runtime (`npu-neuropilot`)
+
+`tools/npu-neuropilot` is the required installer/updater for the native aarch64 glibc **Neuron 6** (`neuron/6`, `ncc-tflite 6.3.3`) + **APUSYS MDW v2** (`mdw/android13`) + **`mt8188/nhw`** stack fetched directly from MediaTek's official GitLab repositories into `/opt/mtk-neuropilot/` and `/etc/apusys/mt6895/nhw`. It keeps proprietary MediaTek binaries out of distro images.
+
+```sh
+sudo npu-neuropilot            # interactive menu (enable / check / update / status / disable)
+sudo npu-neuropilot enable     # sparse fetch neuron/6 + mdw/android13 + mt8188/nhw (~101 MiB)
+npu-neuropilot check           # check upstream scarthgap / mt8188 commits (exit 10 = update)
+sudo npu-neuropilot update     # atomic update to latest upstream commits
+npu-neuropilot compile in.tflite out.dla   # --arch=mdla3.0 --num-mdla=2 --relax-fp32 --opt-bw --l1-size-kb=2048
+npu-neuropilot run out.dla -i in.bin -o out.bin -c 20 -b 100
+sudo npu-neuropilot disable    # remove /opt/mtk-neuropilot, managed nhw and /usr/local/bin wrappers
+```
+
+Verified on Redmi K50 (`unet_bayer_fast_npu.tflite`, `1×256×256×4` FP32): compiling with `--arch=mdla3.0 --num-mdla=2 --relax-fp32 --opt-bw --l1-size-kb=2048` ran in `23.80–24.05 ms` (vs `42.99–44.17 ms` with stock `libtflite_mtk.so` `DEEP_FUSION | LOW_LATENCY`), bit-exact against unoptimized Neuron 6 (`262144/262144`, `apu-wdt=0`). It does not load stock Neuron 5 (`V212802`) `.dla` models or include `libtflite_mtk.so` / MT6895 MVPU 1.0.
 
 ## License
 

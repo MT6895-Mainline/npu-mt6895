@@ -1,0 +1,353 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Install, update, and run MediaTek NeuroPilot 6 + MDW v2 + ONNX Runtime EP (MT6895)."""
+import argparse
+import ctypes.util
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+GH_PROXY = "https://gh-proxy.com/"
+USE_PROXY = False
+
+INSTALL_DIR = Path("/opt/mtk-neuropilot")
+STATE_FILE = INSTALL_DIR / "state.json"
+NHW_TARGET = Path("/etc/apusys/mt6895/nhw")
+WRAPPER_DIR = Path("/usr/local/bin")
+WRAPPERS = ("ncc-tflite", "neuronrt")
+WRAPPER_TAG = "# NPU-NEUROPILOT-WRAPPER"
+
+SOURCES = {
+    "prebuilts": (
+        "scarthgap",
+        ("neuron/6", "mdw/android13", "LICENSE"),
+        (
+            "https://github.com/external-mirrors/mediatek-aiot-rity-mtk-neuropilot-prebuilts.git",
+            "https://gitlab.com/mediatek/aiot/rity/mtk-neuropilot-prebuilts.git",
+        ),
+    ),
+    "firmware": (
+        "mt8188",
+        ("nhw",),
+        (
+            "https://github.com/external-mirrors/mediatek-aiot-bsp-mtk-apusys-firmware.git",
+            "https://gitlab.com/mediatek/aiot/bsp/mtk-apusys-firmware.git",
+        ),
+    ),
+    "onnxrt": (
+        "v1.26.0",
+        ("ort_w_ep/usr/lib", "LICENSE"),
+        (
+            "https://github.com/external-mirrors/mediatek-aiot-rity-onnxruntime-prebuilt.git",
+            "https://gitlab.com/mediatek/aiot/rity/onnxruntime-prebuilt.git",
+        ),
+    ),
+}
+
+COMPAT_SYMLINKS = {
+    "libapu_mdw.so": "libapu_mdw.so.2.0.0",
+    "libapu_mdw_batch.so": "libapu_mdw_batch.so.2.0.0",
+    "libapusys_edma.so": "libapusys_edma.so.3.0.0",
+}
+
+
+def proxied(url):
+    return GH_PROXY + url if USE_PROXY and url.startswith("https://github.com/") else url
+
+
+def require_root():
+    if os.geteuid() != 0:
+        sys.exit("error: requires root (try sudo).")
+
+
+def load_state():
+    try:
+        return json.loads(STATE_FILE.read_text(encoding="utf-8")) if STATE_FILE.is_file() else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def confirm(prompt, default=False):
+    if not sys.stdin.isatty():
+        return default
+    try:
+        ans = input(f"{prompt} {'[Y/n]' if default else '[y/N]'} ").strip().lower()
+    except EOFError:
+        return default
+    return (ans in ("y", "yes")) if ans else default
+
+
+def missing_deps():
+    missing = [("git", "git")] if not shutil.which("git") else []
+    for lib, pkg in (("c++", "libc++1"), ("c++abi", "libc++abi1"), ("stdc++", "libstdc++6"), ("z", "zlib1g")):
+        if not ctypes.util.find_library(lib) and not list(Path("/usr/lib/aarch64-linux-gnu").glob(f"lib{lib}.so*")):
+            missing.append((f"lib{lib}", pkg))
+    return missing
+
+
+def git_remote_head(name):
+    branch, _, urls = SOURCES[name]
+    ref = f"refs/heads/{branch}"
+    errs = []
+    for url in urls:
+        res = subprocess.run(["git", "ls-remote", proxied(url), ref], capture_output=True, text=True)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == ref:
+                    return url, parts[0]
+        errs.append(url)
+    raise RuntimeError(f"failed to resolve {name} ({branch}) from {', '.join(errs)}")
+
+
+def sparse_fetch(name, dest):
+    branch, paths, urls = SOURCES[name]
+    for url in urls:
+        if dest.exists():
+            shutil.rmtree(dest)
+        dest.mkdir(parents=True)
+        try:
+            subprocess.run(["git", "clone", "--depth", "1", "--branch", branch, "--filter=blob:none",
+                            "--no-checkout", proxied(url), str(dest)], check=True)
+            subprocess.run(["git", "-C", str(dest), "sparse-checkout", "init", "--cone"], check=True)
+            subprocess.run(["git", "-C", str(dest), "sparse-checkout", "set", *paths], check=True)
+            subprocess.run(["git", "-C", str(dest), "checkout"], check=True)
+            sha = subprocess.check_output(["git", "-C", str(dest), "rev-parse", "HEAD"], text=True).strip()
+            return url, sha
+        except subprocess.CalledProcessError:
+            continue
+    raise RuntimeError(f"failed to fetch {name} ({branch}) from any source")
+
+
+def copy_contents(src, dst, mode=None, skip_prefix=None):
+    dst.mkdir(parents=True, exist_ok=True)
+    for item in src.iterdir():
+        if skip_prefix and item.name.startswith(skip_prefix):
+            continue
+        target = dst / item.name
+        if item.is_symlink():
+            target.unlink(missing_ok=True)
+            os.symlink(os.readlink(item), target)
+        elif item.is_dir():
+            shutil.copytree(item, target, symlinks=True, dirs_exist_ok=True)
+        else:
+            shutil.copy2(item, target)
+            if mode is not None:
+                os.chmod(target, mode)
+
+
+def lib_env():
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = f"{INSTALL_DIR}/lib" + (f":{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else "")
+    return env
+
+
+def manage_wrappers(install=True):
+    created = []
+    for name in WRAPPERS:
+        w = WRAPPER_DIR / name
+        if install:
+            if w.exists() and WRAPPER_TAG not in w.read_text(encoding="utf-8", errors="ignore"):
+                continue
+            WRAPPER_DIR.mkdir(parents=True, exist_ok=True)
+            w.write_text(f"#!/bin/sh\n{WRAPPER_TAG}\nLD_LIBRARY_PATH=\"{INSTALL_DIR}/lib${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}\" exec \"{INSTALL_DIR}/bin/{name}\" \"$@\"\n", encoding="utf-8")
+            os.chmod(w, 0o755)
+            created.append(str(w))
+        elif w.exists() and WRAPPER_TAG in w.read_text(encoding="utf-8", errors="ignore"):
+            w.unlink()
+    return created
+
+
+def do_install(accept_license=False):
+    require_root()
+    missing = missing_deps()
+    if missing:
+        pkgs = " ".join(sorted({p for _, p in missing}))
+        sys.exit(f"error: missing deps ({pkgs}). Run: sudo apt-get install --no-install-recommends {pkgs}")
+    if not accept_license:
+        print("Fetches NeuroPilot 6 (neuron/6 + mdw/android13), mt8188/nhw, and ONNX Runtime 1.26.0 EP")
+        print(f"Source: GitHub external-mirrors (fallback: MediaTek GitLab){f' via {GH_PROXY}' if USE_PROXY else ''}")
+        print("Proprietary MediaTek AIoT SLA v1 applies; LICENSE is kept in /opt/mtk-neuropilot/LICENSE.")
+        if not confirm("Accept MediaTek AIoT SLA v1 and install (~134 MiB installed)?", default=False):
+            return 1
+
+    staging, backup = Path(f"{INSTALL_DIR}.new"), Path(f"{INSTALL_DIR}.old")
+    with tempfile.TemporaryDirectory(prefix="npu-neuropilot-") as tmp:
+        fetched = {}
+        dirs = {}
+        for name in SOURCES:
+            print(f"Fetching {name} ({SOURCES[name][0]})...")
+            dirs[name] = Path(tmp) / name
+            url, sha = sparse_fetch(name, dirs[name])
+            fetched[name] = {"repo": url, "branch": SOURCES[name][0], "commit": sha}
+
+        shutil.rmtree(staging, ignore_errors=True)
+        copy_contents(dirs["prebuilts"] / "neuron/6/usr/lib64", staging / "lib")
+        copy_contents(dirs["prebuilts"] / "mdw/android13/usr/lib64", staging / "lib")
+        copy_contents(dirs["onnxrt"] / "ort_w_ep/usr/lib", staging / "lib", skip_prefix="python")
+        for link, target in COMPAT_SYMLINKS.items():
+            os.symlink(target, staging / "lib" / link)
+        copy_contents(dirs["prebuilts"] / "neuron/6/usr/sbin", staging / "bin", mode=0o755)
+        copy_contents(dirs["prebuilts"] / "mdw/android13/usr/sbin", staging / "bin", mode=0o755)
+        copy_contents(dirs["prebuilts"] / "neuron/6/usr/include", staging / "include")
+        (staging / "nhw").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dirs["firmware"] / "nhw", staging / "nhw/nhw")
+        shutil.copy2(dirs["prebuilts"] / "LICENSE", staging / "LICENSE")
+        if (dirs["onnxrt"] / "LICENSE").is_file():
+            shutil.copy2(dirs["onnxrt"] / "LICENSE", staging / "LICENSE.onnxruntime")
+
+        NHW_TARGET.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(staging / "nhw/nhw", NHW_TARGET)
+        os.chmod(NHW_TARGET, 0o644)
+
+        shutil.rmtree(backup, ignore_errors=True)
+        if INSTALL_DIR.exists():
+            INSTALL_DIR.rename(backup)
+        try:
+            staging.rename(INSTALL_DIR)
+        except Exception:
+            if backup.exists() and not INSTALL_DIR.exists():
+                backup.rename(INSTALL_DIR)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
+
+        state = {
+            "sources": fetched,
+            "nhw_path": str(NHW_TARGET),
+            "wrappers": manage_wrappers(install=True),
+            "installed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }
+        STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+    check = subprocess.run([str(INSTALL_DIR / "bin/ncc-tflite"), "--arch=?"], env=lib_env(), capture_output=True, text=True)
+    print(f"Installed to {INSTALL_DIR} (mdla3.0 sanity: {'OK' if 'mdla3.0' in check.stdout else 'FAILED'})")
+    return 0
+
+
+def cmd_check(as_json=False):
+    state = load_state()
+    if not state:
+        print(json.dumps({"installed": False}) if as_json else "Not installed.")
+        return 2
+    srcs = state.get("sources", {})
+    out, changed = {}, False
+    for name in SOURCES:
+        url, remote = git_remote_head(name)
+        local = srcs.get(name, {}).get("commit", "")
+        c = remote != local
+        changed = changed or c
+        out[name] = {"source": url, "local": local, "remote": remote, "changed": c}
+        if not as_json:
+            print(f"{name:10s} local={local[:12]} remote={remote[:12]}{' [UPDATE]' if c else ' [ok]'}")
+    if as_json:
+        print(json.dumps({"installed": True, "update_available": changed, "sources": out}, indent=2))
+    return 10 if changed else 0
+
+
+def cmd_status(as_json=False):
+    state = load_state()
+    installed = bool(state and INSTALL_DIR.is_dir())
+    if as_json:
+        print(json.dumps({"installed": installed, "nhw_present": NHW_TARGET.is_file(), "state": state}, indent=2))
+        return 0 if installed else 2
+    if not installed:
+        print(f"Not installed ({INSTALL_DIR}).")
+        return 2
+    print(f"Installed at {INSTALL_DIR} (nhw: {'present' if NHW_TARGET.is_file() else 'MISSING'})")
+    for name, info in state.get("sources", {}).items():
+        print(f"  {name:10s} {info.get('commit', '')[:12]} ({info.get('branch', '?')})")
+    return 0
+
+
+def cmd_disable(yes=False):
+    require_root()
+    if not yes and not confirm(f"Remove {INSTALL_DIR} and {NHW_TARGET}?", default=True):
+        return 1
+    manage_wrappers(install=False)
+    NHW_TARGET.unlink(missing_ok=True)
+    for parent in (NHW_TARGET.parent, NHW_TARGET.parent.parent):
+        try:
+            parent.rmdir()
+        except OSError:
+            break
+    shutil.rmtree(INSTALL_DIR, ignore_errors=True)
+    print(f"Removed {INSTALL_DIR}")
+    return 0
+
+
+def exec_tool(name, argv):
+    binary = INSTALL_DIR / "bin" / name
+    if not binary.is_file():
+        sys.exit(f"error: {binary} not found; run: sudo npu-neuropilot enable")
+    os.execve(str(binary), [str(binary), *argv], lib_env())
+
+
+def main():
+    global USE_PROXY
+    argv = sys.argv[1:]
+    USE_PROXY = any(a in ("-p", "--proxy") for a in argv)
+    argv = [a for a in argv if a not in ("-p", "--proxy")]
+
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest="cmd")
+    pe = sub.add_parser("enable", help="install NeuroPilot 6 + MDW v2 + mt8188 nhw + ONNX Runtime EP")
+    pe.add_argument("--accept-license", action="store_true")
+    pu = sub.add_parser("update", help="update if upstream changed")
+    pu.add_argument("-y", "--yes", action="store_true")
+    pu.add_argument("--force", action="store_true")
+    pc = sub.add_parser("check", help="check upstream commits (exit 10 = update)")
+    pc.add_argument("--json", action="store_true")
+    ps = sub.add_parser("status", help="show installation status")
+    ps.add_argument("--json", action="store_true")
+    pd = sub.add_parser("disable", aliases=["uninstall"], help="remove installed files")
+    pd.add_argument("-y", "--yes", action="store_true")
+    pcomp = sub.add_parser("compile", help="compile .tflite to MDLA 3.0 .dla")
+    pcomp.add_argument("input")
+    pcomp.add_argument("output")
+    pcomp.add_argument("--num-mdla", type=int, default=2)
+    pcomp.add_argument("--l1-size-kb", type=int, default=2048)
+    pcomp.add_argument("extra", nargs=argparse.REMAINDER)
+    pr = sub.add_parser("run", help="run .dla via neuronrt")
+    pr.add_argument("model")
+    pr.add_argument("extra", nargs=argparse.REMAINDER)
+
+    if not argv:
+        if not sys.stdin.isatty():
+            return cmd_status()
+        print("1) Enable/reinstall  2) Check updates  3) Update  4) Status  5) Disable  q) Quit")
+        ch = input("Select: ").strip().lower()
+        argv = {"1": ["enable"], "2": ["check"], "3": ["update"], "4": ["status"], "5": ["disable"]}.get(ch, [])
+        if not argv:
+            return 0
+
+    args = p.parse_args(argv)
+    if args.cmd == "enable":
+        return do_install(args.accept_license)
+    if args.cmd == "update":
+        if not args.force and cmd_check() == 0:
+            print("Already up to date.")
+            return 0
+        return do_install(accept_license=args.yes)
+    if args.cmd == "check":
+        return cmd_check(args.json)
+    if args.cmd == "status":
+        return cmd_status(args.json)
+    if args.cmd in ("disable", "uninstall"):
+        return cmd_disable(args.yes)
+    if args.cmd == "compile":
+        return exec_tool("ncc-tflite", ["--arch=mdla3.0", f"--num-mdla={args.num_mdla}",
+                                        f"--l1-size-kb={args.l1_size_kb}", "--relax-fp32",
+                                        "--opt-bw", *args.extra, args.input, "-o", args.output])
+    if args.cmd == "run":
+        return exec_tool("neuronrt", ["-m", "hw", "-a", args.model, *args.extra])
+    p.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -118,10 +118,6 @@ static int xfer(int sfd, const struct npu_req *req, const int *tx_fds, size_t tx
 static void init_req(struct npu_req *req, uint32_t type)
 {
 	memset(req, 0, NPU_REQ_HEADER);
-	if (type == NPU_MSG_CL_RUN)
-		memset(&req->cl, 0, offsetof(struct npu_cl_launch, ranges));
-	if (type == NPU_MSG_CL_BUILD)
-		memset(req->model_id, 0, sizeof(req->model_id));
 	req->magic = NPU_PROTO_MAGIC;
 	req->version = NPU_PROTO_VERSION;
 	req->type = type;
@@ -393,73 +389,6 @@ int npu_alloc_dmabuf(npu_ctx *ctx, size_t bytes, int *out_fd)
 	init_req(&req, NPU_MSG_ALLOC);
 	req.alloc_bytes = bytes;
 	return set_err(ctx, xfer(ctx->fd, &req, NULL, 0, &resp, out_fd));
-}
-
-npu_session *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *source)
-{
-	if (!ctx || !kernel_name || !kernel_name[0] || strlen(kernel_name) >= NPU_MAX_NAME ||
-	    !source || !source[0]) {
-		set_err(ctx, NPU_ERR_PROTO);
-		errno = EINVAL;
-		return NULL;
-	}
-	size_t len = strlen(source);
-	if (len > NPU_CL_MAX_SRC) {
-		set_err(ctx, NPU_ERR_SIZE);
-		errno = E2BIG;
-		return NULL;
-	}
-	int mfd = source_fd("npu-cl-src", source, len);
-	if (mfd < 0) {
-		set_err(ctx, NPU_ERR_IO);
-		return NULL;
-	}
-	struct npu_req req;
-	init_req(&req, NPU_MSG_CL_BUILD);
-	req.alloc_bytes = len;
-	strncpy(req.model_id, kernel_name, sizeof(req.model_id) - 1);
-	npu_session *sess = open_session(ctx, &req, &mfd, 1);
-	close(mfd);
-	return sess;
-}
-
-int npu_cl_run(npu_session *sess, const struct npu_cl_launch_desc *desc,
-	       struct npu_profile *profile)
-{
-	if (!sess || !desc || !desc->work_dim || desc->work_dim > 3 ||
-	    desc->num_buffers > NPU_MAX_IO || desc->num_scalars > NPU_CL_MAX_SCALARS ||
-	    desc->repeat > 255)
-		return sess ? set_err(sess->ctx, NPU_ERR_PROTO) : NPU_ERR_PROTO;
-	struct npu_req req;
-	struct npu_resp resp;
-	int fds[NPU_MAX_IO];
-	init_req(&req, NPU_MSG_CL_RUN);
-	req.session_id = sess->id;
-	req.flags = desc->work_dim;
-	req.num_inputs = desc->num_buffers;
-	req.num_outputs = desc->num_scalars;
-	req.cl.repeat = desc->repeat ? desc->repeat : 1;
-	for (uint32_t i = 0; i < desc->work_dim; i++) {
-		if (!desc->gsz[i])
-			return set_err(sess->ctx, NPU_ERR_PROTO);
-		req.cl.gsz[i] = desc->gsz[i];
-	}
-	for (uint32_t i = 0; i < desc->num_buffers; i++) {
-		const struct npu_cl_buffer_arg *b = &desc->buffers[i];
-		if (b->fd < 0 || b->mode < NPU_CL_BUF_READ || b->mode > NPU_CL_BUF_RW)
-			return set_err(sess->ctx, NPU_ERR_PROTO);
-		if (!b->bytes || b->bytes > NPU_MAX_TENSOR_BYTES || b->offset > INT64_MAX - b->bytes)
-			return set_err(sess->ctx, NPU_ERR_SIZE);
-		req.cl.ranges[i].offset = b->offset;
-		req.cl.ranges[i].bytes = b->bytes;
-		fds[i] = b->fd;
-		req.cl.buf_modes |= b->mode << (2 * i);
-	}
-	memcpy(req.cl.scalars, desc->scalars, sizeof(uint32_t) * desc->num_scalars);
-	int rc = xfer(sess->ctx->fd, &req, fds, desc->num_buffers, &resp, NULL);
-	if (rc == NPU_OK && profile)
-		*profile = resp.profile;
-	return set_err(sess->ctx, rc);
 }
 
 static int inference(npu_session *sess, uint32_t type, const int *in_fds, size_t num_in,

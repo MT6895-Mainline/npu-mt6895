@@ -63,25 +63,18 @@ struct model_entry {
 
 struct session_entry {
 	bool     in_use;
-	bool     is_cl;
 	int      client_idx;
 	uint64_t id;
 	size_t   model_idx;
-	/* MVPU OpenCL resources (is_cl == true) */
-	void    *cl_prog;
-	void    *cl_kern;
 };
 
 struct npud_config {
 	const char  *dma_heap;
 	const char  *runtime_lib;
-	const char  *tflite_lib;
-	const char  *mvpu_lib;
 	const char  *graph_lib;
 	const char  *edma_lib;
 	unsigned int workers;
 	uint32_t job_timeout_ms;
-	bool         enable_mvpu;
 	bool         force_copy;
 };
 
@@ -90,17 +83,12 @@ extern pthread_mutex_t g_models_mu;
 extern struct npu_scheduler *g_sched;
 extern struct model_entry g_models[MAX_MODEL_INSTANCES];
 
-/* The vendor OpenCL API has shared process-wide state. */
-extern pthread_mutex_t g_mvpu_mu;
-
 #define INFERENCE_FEATURES (NPU_CAP_ASYNC_SCHED | NPU_CAP_MULTI_OPTS_CACHE | \
 			    NPU_CAP_EVENTFD | NPU_CAP_CANCEL | NPU_CAP_PROFILE)
 #define INFERENCE_OPTIONS (NPU_OPT_NO_CACHE | NPU_OPT_PRIORITY | NPU_OPT_ACCEL_MODE)
 
 struct npu_backend_caps neuron_caps(void);
-struct npu_backend_caps tflite_caps(void);
 struct npu_backend_caps graph_caps(void);
-struct npu_backend_caps mvpu_caps(uint32_t *max_wg_size);
 struct npu_backend_caps edma_caps(void);
 
 /* Common helpers (ipc.c) */
@@ -147,27 +135,8 @@ int neuron_run_model(struct model_entry *m, const int *fds, size_t nfds,
 		     struct npu_profile *profile);
 void neuron_release_model(struct model_entry *m);
 
-/* Backend: Neuron TFLite (.tflite) */
-bool tflite_init_import(void *so);
-void *tflite_find_delegate(const struct model_entry *m);
-bool tflite_invoke_imported(struct model_entry *m, const int *fds, size_t nfds,
-			    int (*invoke)(void *), struct npu_profile *profile, int *rc);
+/* Metadata helper (tflite_meta.c, used by unit tests) */
 void tflite_read_quantization(struct model_entry *m, uint32_t ni, uint32_t no);
-bool tflite_has_suffix(const char *path);
-bool tflite_has_adapter(void);
-int tflite_load_model(struct model_entry *m, const struct npu_open_opts *opts);
-int tflite_run_model(struct model_entry *m, const int *fds, size_t nfds,
-		     void **mapped, size_t *map_len, int *status_out,
-		     struct npu_profile *profile);
-void tflite_release_model(struct model_entry *m);
-
-/* Backend: MVPU OpenCL 1.2 + Batch */
-void mvpu_handle_cl_build(int cidx, int cfd, const struct npu_req *req,
-			  int *fds, size_t nfds);
-void mvpu_handle_cl_run(int cidx, int cfd, const struct npu_req *req,
-			int *fds, size_t nfds, uint64_t queue_us);
-void mvpu_release_session(struct session_entry *s);
-void mvpu_release_all(void);
 
 /* Backend: Dynamic JSON Graph (Neuron C API) */
 void graph_handle_open(int cidx, int cfd, const struct npu_req *req,

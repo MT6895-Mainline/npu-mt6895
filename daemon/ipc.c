@@ -23,7 +23,6 @@
 
 pthread_mutex_t g_models_mu = PTHREAD_MUTEX_INITIALIZER;
 struct model_entry g_models[MAX_MODEL_INSTANCES];
-pthread_mutex_t g_mvpu_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t models_changed = PTHREAD_COND_INITIALIZER;
 static pthread_mutex_t sessions_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct session_entry sessions[MAX_SESSIONS];
@@ -504,9 +503,7 @@ void put_model(size_t midx, bool job)
 
 	if (m->is_graph)
 		graph_release_model(m);
-	else if (m->is_tflite)
-		tflite_release_model(m);
-	else
+	else if (!m->is_tflite)
 		neuron_release_model(m);
 	if (m->model_fd >= 0)
 		close(m->model_fd);
@@ -523,11 +520,7 @@ void release_session(struct session_entry *s)
 	if (!s->in_use)
 		return;
 	size_t midx = s->model_idx;
-	if (s->is_cl) {
-		pthread_mutex_lock(&g_mvpu_mu);
-		mvpu_release_session(s);
-		pthread_mutex_unlock(&g_mvpu_mu);
-	} else if (midx < MAX_MODEL_INSTANCES) {
+	if (midx < MAX_MODEL_INSTANCES) {
 		npu_sched_detach_session(g_sched, s->client_idx, s->id);
 		put_model(midx, false);
 	}
@@ -545,7 +538,6 @@ void close_client_sessions(int cidx)
 void release_all_models(void)
 {
 	/* All connection workers and the scheduler have already been joined. */
-	mvpu_release_all();
 	graph_release_all();
 	edma_release_all();
 }

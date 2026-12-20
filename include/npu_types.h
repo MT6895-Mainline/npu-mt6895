@@ -16,13 +16,6 @@
 #define NPU_MAX_COMPILE_MS   300000u
 #define NPU_MAX_PARTITIONS   1024u
 #define NPU_CACHE_DIR        "/tmp/npu-mt6895"
-#define NPU_CL_MAX_SRC       (64u * 1024u)
-#define NPU_CL_MAX_SCALARS   8u
-
-/* Buffer direction bits in buf_modes (2 bits per buffer). */
-#define NPU_CL_BUF_READ      1u
-#define NPU_CL_BUF_WRITE     2u
-#define NPU_CL_BUF_RW        3u
 
 enum npu_status {
 	NPU_OK                  = 0,
@@ -94,7 +87,6 @@ static inline uint64_t npu_tensor_storage_bytes(const struct npu_tensor_desc *de
 /* Capability bits reported by struct npu_caps.backends */
 #define NPU_BACKEND_DLA            (1u << 0)
 #define NPU_BACKEND_TFLITE         (1u << 1)
-#define NPU_BACKEND_MVPU_CL        (1u << 2)
 #define NPU_BACKEND_GRAPH          (1u << 3)
 #define NPU_BACKEND_EDMA           (1u << 4)
 
@@ -103,7 +95,6 @@ static inline uint64_t npu_tensor_storage_bytes(const struct npu_tensor_desc *de
 #define NPU_CAP_ASYNC_SCHED        (1u << 1)
 #define NPU_CAP_OPEN_FD            (1u << 2)
 #define NPU_CAP_MULTI_OPTS_CACHE   (1u << 3)
-#define NPU_CAP_MVPU_BATCH         (1u << 4)
 
 #define NPU_CAP_PROFILE            (1u << 5)
 #define NPU_CAP_EVENTFD            (1u << 6)
@@ -128,14 +119,12 @@ struct npu_caps {
 	uint32_t backends;          /* NPU_BACKEND_* bitmask */
 	uint32_t flags;             /* NPU_CAP_* bitmask */
 	uint32_t mdla_cores;
-	uint32_t mvpu_cores;
-	uint32_t max_wg_size;
 	uint32_t max_io;
 	uint32_t max_models;        /* live model instances */
 	uint32_t max_sessions;      /* open handles across all connections */
 	uint32_t max_jobs;          /* queued, running and uncollected jobs */
 	uint32_t max_workers;       /* simultaneous scheduled inferences */
-	struct npu_backend_caps dla, tflite, graph, mvpu, edma;
+	struct npu_backend_caps dla, tflite, graph, edma;
 };
 
 /* Flags for struct npu_open_opts.flags */
@@ -233,23 +222,6 @@ struct npu_profile {
 	uint64_t exec_us;
 	uint32_t flags;       /* measured NPU_PROFILE_* intervals */
 	uint32_t reserved;
-};
-
-struct npu_cl_buffer_arg {
-	int fd;
-	uint32_t mode;        /* NPU_CL_BUF_READ, WRITE or RW */
-	uint64_t offset;      /* first byte visible to the kernel */
-	uint64_t bytes;       /* required, nonzero logical length */
-};
-
-struct npu_cl_launch_desc {
-	uint32_t work_dim;
-	uint32_t gsz[3];
-	uint32_t num_buffers;
-	struct npu_cl_buffer_arg buffers[NPU_MAX_IO];
-	uint32_t num_scalars;
-	uint32_t scalars[NPU_CL_MAX_SCALARS];
-	uint32_t repeat;      /* 0 or 1 for one launch, 2..255 for native Batch */
 };
 
 struct npu_model_info {

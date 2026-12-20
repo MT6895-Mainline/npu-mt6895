@@ -16,15 +16,15 @@ Pass NULL to `npu_connect()` to use `/run/npu-mt6895/npu.sock`. If the call retu
 
 Use a separate `npu_ctx` for each concurrent request stream. Calls sharing one context must be serialized, including calls on different sessions. The daemon serves up to 32 connections independently. A blocking call on one connection leaves the listener and other connections free to handle requests.
 
-The first `npu_get_caps()` resolves the required vendor functions. `caps.backends` reports the available backends. `caps.flags` is the union of their features. Inspect `caps.dla`, `caps.tflite`, `caps.graph`, `caps.mvpu` and `caps.edma` individually.
+The first `npu_get_caps()` resolves the required runtime functions. `caps.backends` reports the available backends. `caps.flags` is the union of their features. Inspect `caps.dla`, `caps.tflite`, `caps.graph` and `caps.edma` individually.
 
 | Per-backend field | How to use it |
 | --- | --- |
-| `flags` | Check `NPU_CAP_*` bits for execution, profiling, eventfd, cancellation and native MVPU Batch. Zero means unavailable. |
+| `flags` | Check `NPU_CAP_*` bits for execution, profiling, eventfd and cancellation. Zero means unavailable. |
 | `options` | Check `NPU_OPT_*` bits before requesting settings. Availability can depend on the selected accelerator. |
 | `metadata` | Check `NPU_TENSOR_*` bits for fields the runtime may report. Always inspect each tensor's own flags. |
 
-MVPU discovery checks the device and all five Batch symbols. `max_wg_size` is zero if the device query fails. A backend can still reject a model. For example, [RELU, RELU6 and LOGISTIC require UINT8 on MT6895](GRAPH.md#activation-types-on-redmi-k50).
+A backend can still reject a model. For example, [RELU, RELU6 and LOGISTIC require UINT8 on MT6895](GRAPH.md#activation-types-on-redmi-k50).
 
 Use the returned limits for resource planning. All connections share the model, session and job slots. Exhausting any pool returns `NPU_ERR_LIMIT`.
 
@@ -32,11 +32,11 @@ Use the returned limits for resource planning. All connections share the model, 
 | --- | ---: | --- |
 | `max_io` | 16 | Inputs and outputs each have this limit |
 | `max_models` | 64 | Live DLA, TFLite and Graph instances, including those retained by unfinished jobs |
-| `max_sessions` | 64 | Open sessions, including shared models and MVPU kernels |
+| `max_sessions` | 64 | Open sessions, including shared models |
 | `max_jobs` | 64 | Queued, running and completed inference jobs with uncollected results |
 | `max_workers` | 2 by default | Concurrent DLA, TFLite and Graph inferences in the shared scheduler |
 
-The daemon starts two inference workers by default. Set `npud --workers N` (1–64) to change the pool size. `npu_get_caps()` reports the configured count in `max_workers`. The vendor runtime controls placement on the two MDLA cores. MVPU and EDMA serialize calls independently.
+The daemon starts two inference workers by default. Set `npud --workers N` (1–64) to change the pool size. `npu_get_caps()` reports the configured count in `max_workers`. The vendor runtime controls placement on the two MDLA cores. EDMA serializes calls independently.
 
 Workers can run different model instances concurrently. Jobs sharing a model instance execute one at a time, including across sessions and connections. A job waiting for its instance stays queued and cancelable. The worker can pick another eligible job. To run the same model concurrently, open separate sessions with `NPU_OPT_NO_CACHE`, provide separate output buffers and submit to both before waiting. Private instances use additional memory and model slots.
 
@@ -71,7 +71,7 @@ The K50 DLA library provides separate logical and padded sizes. It exposes an in
 
 ### Querying the DMA-BUF path
 
-`npu_get_info()` queries the daemon on every call. Check its return value before using the descriptors. It supports DLA, TFLite and Graph sessions. MVPU kernel sessions return `NPU_ERR_INVALID_SESSION`.
+`npu_get_info()` queries the daemon on every call. Check its return value before using the descriptors. It supports DLA and Graph sessions.
 
 | `info.dmabuf_mode` | Meaning |
 | --- | --- |
@@ -83,7 +83,7 @@ The K50 DLA library provides separate logical and padded sizes. It exposes an in
 
 DLA records the first successful path per instance. TFLite reports the most recent successful path and checks each new set of buffers. All sessions sharing the instance see the same value. The K50 Neuron delegate can import distinct DMA-BUFs for static FP32 and UINT8 I/O when a single delegated partition handles the entire model. Other cases use the interpreter copy path, including CPU execution, partial delegation and aliased buffers. An import failure falls back before invocation. A failed invocation returns an error without retrying inference.
 
-The TFLite and MVPU extensions require a matching vendor library build ID. Unknown builds use the copy path. Use `npud --no-dmabuf-fd` to force the copy path for DLA, TFLite and MVPU. Graph and EDMA always import FDs.
+Use `npud --no-dmabuf-fd` to force the copy path for DLA. Graph and EDMA always import FDs.
 
 ### `struct npu_open_opts`
 
@@ -194,21 +194,19 @@ Cancel from the submitting session. A successful `npu_cancel` prevents the queue
 
 ### Profiling
 
-Pass a `struct npu_profile *` to `npu_run`, `npu_wait`, `npu_cl_run` or `npu_edma_run`, or NULL to discard timing. Read the profile only on success. These are daemon-side monotonic wall times in microseconds. Check `profile.flags` for the corresponding `NPU_PROFILE_QUEUE`, `NPU_PROFILE_TRANSFER` and `NPU_PROFILE_EXEC` bits. A valid zero can indicate direct access or a sub-microsecond interval. Use `NPU_PROFILE_DIRECT` to distinguish FD import from a fast copy.
+Pass a `struct npu_profile *` to `npu_run`, `npu_wait` or `npu_edma_run`, or NULL to discard timing. Read the profile only on success. These are daemon-side monotonic wall times in microseconds. Check `profile.flags` for the corresponding `NPU_PROFILE_QUEUE`, `NPU_PROFILE_TRANSFER` and `NPU_PROFILE_EXEC` bits. A valid zero can indicate direct access or a sub-microsecond interval. Use `NPU_PROFILE_DIRECT` to distinguish FD import from a fast copy.
 
 | Backend | `queue_us` | `transfer_us` | `exec_us` |
 | --- | --- | --- | --- |
 | DLA | Scheduler wait | CPU synchronization on the fallback path | All vendor run attempts, including initial probing |
 | TFLite | Scheduler wait | Zero for direct import, otherwise input and output copies with CPU synchronization | Invoke |
 | Graph | Scheduler wait | Zero for FD binding | Compute |
-| MVPU | Backend lock wait | Blocking uploads and readbacks for staged arguments | Enqueue through finish for the entire launch or batch |
 | EDMA | Backend lock wait | Zero for direct imports | Sum of device command runs, including the requested copy or transform |
 
 Socket I/O, model loading, memory mapping, argument binding, command construction and batch finalization are outside these three intervals. Measure end-to-end latency at the caller when those costs matter. A wait timeout preserves the job for a later wait.
 
 ## Specialized Accelerators
 
-- [MVPU OpenCL 1.2 & Batch](MVPU.md) — `npu_cl_build` / `npu_cl_run`, limits, examples
 - [Hardware EDMA](EDMA.md) — `npu_edma_run`, `struct npu_edma_desc`, layouts and stride rules
 - [Dynamic JSON Graph](GRAPH.md) — `npu_open_graph_json`, UINT8 activation requirements, limits
 

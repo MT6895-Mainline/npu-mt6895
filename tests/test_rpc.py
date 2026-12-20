@@ -61,10 +61,10 @@ class BackendCaps(c.Structure):
 
 
 class Caps(c.Structure):
-    _fields_ = [(k, u32) for k in ('proto_version', 'backends', 'flags', 'mdla_cores', 'mvpu_cores',
-                                  'max_wg_size', 'max_io', 'max_models', 'max_sessions',
+    _fields_ = [(k, u32) for k in ('proto_version', 'backends', 'flags', 'mdla_cores',
+                                  'max_io', 'max_models', 'max_sessions',
                                   'max_jobs', 'max_workers')]
-    _fields_ += [(k, BackendCaps) for k in ('dla', 'tflite', 'graph', 'mvpu', 'edma')]
+    _fields_ += [(k, BackendCaps) for k in ('dla', 'tflite', 'graph', 'edma')]
 
 
 class Options(c.Structure):
@@ -214,7 +214,7 @@ def exercise(path, daemon, pool, forced, workers):
             reply = legacy.recv(4096)
             assert len(reply) == 16 and struct.unpack_from('=IIi', reply) == (0x524e5055, 6, -1)
         legacy.sendall(struct.pack('=III', 0x524e5055, 6, 7).ljust(40, b'\0'))
-        assert len(legacy.recv(4096)) == 120
+        assert len(legacy.recv(4096)) == 100
 
     model = temp_fd('test-model')
     os.write(model, b'mock dla model')

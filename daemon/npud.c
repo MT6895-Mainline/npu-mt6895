@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 /*
- * npud - Unified MT6895 NPU daemon.
+ * npud - Unified MT6895 NPU daemon (native aarch64 glibc, NeuroPilot 6).
  *
- * Exposes a SOCK_SEQPACKET socket for Debian glibc clients and lazily loads:
- *   - backend_neuron.c  (.dla via libneuron_runtime.5.so)
- *   - backend_tflite.c  (.tflite via libtflite_mtk.so)
- *   - backend_mvpu.c    (MVPU OpenCL 1.2 + Batch via libmvpu_runtime.so)
- *   - backend_graph.c   (JSON dynamic graph via libneuron_adapter_mgvi.so)
- *   - backend_edma.c    (hardware EDMA via libapusys_edma.so)
+ * Exposes a SOCK_SEQPACKET socket for Debian glibc clients and lazily loads
+ * libraries from /opt/mtk-neuropilot/lib (installed by npu-neuropilot):
+ *   - backend_neuron.c  (.dla via libneuronusdk_runtime.mtk.so.6)
+ *   - backend_graph.c   (JSON dynamic graph via libneuronusdk_adapter.mtk.so.6)
+ *   - backend_edma.c    (hardware EDMA via libapusys_edma.so.3 + libapu_mdw.so.2)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -31,14 +30,11 @@ struct npu_scheduler *g_sched;
 
 struct npud_config g_cfg = {
 	.dma_heap    = "/dev/dma_heap/system",
-	.runtime_lib = "libneuron_runtime.5.so",
-	.tflite_lib  = "libtflite_mtk.so",
-	.mvpu_lib    = "libmvpu_runtime.so",
-	.graph_lib   = "libneuron_adapter_mgvi.so",
-	.edma_lib    = "libapusys_edma.so",
+	.runtime_lib = "libneuronusdk_runtime.mtk.so.6",
+	.graph_lib   = "libneuronusdk_adapter.mtk.so.6",
+	.edma_lib    = "libapusys_edma.so.3",
 	.workers     = DEFAULT_WORKERS,
 	.job_timeout_ms = DEFAULT_JOB_TIMEOUT_MS,
-	.enable_mvpu = true,
 };
 
 static volatile sig_atomic_t g_stop;
@@ -98,9 +94,11 @@ fail:
 
 static int load_file_model(struct model_entry *m, const struct npu_open_opts *opts)
 {
+	if (m->is_tflite)
+		return NPU_ERR_UNSUPPORTED;
 	snprintf(m->id, sizeof(m->id), "fd-%zu", (size_t)(m - g_models));
 	snprintf(m->path, sizeof(m->path), "/proc/self/fd/%d", m->model_fd);
-	return m->is_tflite ? tflite_load_model(m, opts) : neuron_load_model(m, opts);
+	return neuron_load_model(m, opts);
 }
 
 static void handle_open_fd(int cidx, int cfd, const struct npu_req *req,
@@ -227,7 +225,7 @@ static int run_job_fn(void *arg, int *status_out, struct npu_profile *profile)
 		status = graph_run_model(m, j->fds, j->nfds, profile);
 		rc = status;
 	} else if (m->is_tflite) {
-		rc = tflite_run_model(m, j->fds, j->nfds, mapped, map_len, &status, profile);
+		rc = NPU_ERR_UNSUPPORTED;
 	} else {
 		rc = neuron_run_model(m, j->fds, j->nfds, mapped, map_len, &status, profile);
 	}
@@ -276,7 +274,7 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 {
 	struct npu_resp resp;
 	struct session_entry *s = find_session(cidx, req->session_id);
-	if (!s || s->is_cl) {
+	if (!s) {
 		init_resp(&resp, NPU_ERR_INVALID_SESSION);
 		goto fail;
 	}
@@ -354,19 +352,6 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		send_resp(cfd, req->type, &resp, NULL, 0);
 		return;
 	}
-	if (req->type == NPU_MSG_CL_BUILD) {
-		pthread_mutex_lock(&g_mvpu_mu);
-		mvpu_handle_cl_build(cidx, cfd, req, fds, nfds);
-		pthread_mutex_unlock(&g_mvpu_mu);
-		return;
-	}
-	if (req->type == NPU_MSG_CL_RUN) {
-		uint64_t start = now_us();
-		pthread_mutex_lock(&g_mvpu_mu);
-		mvpu_handle_cl_run(cidx, cfd, req, fds, nfds, now_us() - start);
-		pthread_mutex_unlock(&g_mvpu_mu);
-		return;
-	}
 	if (req->type == NPU_MSG_GRAPH_OPEN) {
 		graph_handle_open(cidx, cfd, req, fds, nfds);
 		return;
@@ -407,23 +392,15 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		 * allow software runtimes and Linux test doubles without APUSYS. */
 		if (has_apu || g_cfg.runtime_lib[0] == '/')
 			c->dla = neuron_caps();
-		if (has_apu || g_cfg.tflite_lib[0] == '/')
-			c->tflite = tflite_caps();
 		if (has_apu || g_cfg.graph_lib[0] == '/')
 			c->graph = graph_caps();
-		if (g_cfg.enable_mvpu && (has_apu || g_cfg.mvpu_lib[0] == '/'))
-			c->mvpu = mvpu_caps(&c->max_wg_size);
 		if (has_apu)
 			c->edma = edma_caps();
 		if (c->dla.flags) c->backends |= NPU_BACKEND_DLA;
-		if (c->tflite.flags) c->backends |= NPU_BACKEND_TFLITE;
 		if (c->graph.flags) c->backends |= NPU_BACKEND_GRAPH;
-		if (c->mvpu.flags) c->backends |= NPU_BACKEND_MVPU_CL;
 		if (c->edma.flags) c->backends |= NPU_BACKEND_EDMA;
-		c->flags = c->dla.flags | c->tflite.flags | c->graph.flags |
-			   c->mvpu.flags | c->edma.flags;
+		c->flags = c->dla.flags | c->graph.flags | c->edma.flags;
 		c->mdla_cores = has_apu ? 2u : 0u;
-		c->mvpu_cores = c->mvpu.flags ? 1u : 0u;
 		c->max_workers = g_cfg.workers;
 		c->max_io = NPU_MAX_IO;
 		c->max_models = MAX_MODEL_INSTANCES;
@@ -447,7 +424,7 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		break;
 	case NPU_MSG_INFO: {
 		struct session_entry *s = find_session(cidx, req->session_id);
-		if (!s || s->is_cl) {
+		if (!s) {
 			init_resp(&resp, NPU_ERR_INVALID_SESSION);
 		} else {
 			init_resp(&resp, NPU_OK);
@@ -711,25 +688,17 @@ int main(int argc, char **argv)
 			g_cfg.dma_heap = argv[++i];
 		} else if (!strcmp(argv[i], "--runtime-lib") && i + 1 < argc) {
 			g_cfg.runtime_lib = argv[++i];
-		} else if (!strcmp(argv[i], "--tflite-lib") && i + 1 < argc) {
-			g_cfg.tflite_lib = argv[++i];
-		} else if (!strcmp(argv[i], "--mvpu-lib") && i + 1 < argc) {
-			g_cfg.mvpu_lib = argv[++i];
 		} else if (!strcmp(argv[i], "--graph-lib") && i + 1 < argc) {
 			g_cfg.graph_lib = argv[++i];
 		} else if (!strcmp(argv[i], "--edma-lib") && i + 1 < argc) {
 			g_cfg.edma_lib = argv[++i];
-		} else if (!strcmp(argv[i], "--disable-mvpu")) {
-			g_cfg.enable_mvpu = false;
 		} else if (!strcmp(argv[i], "--no-dmabuf-fd")) {
 			g_cfg.force_copy = true;
 		} else {
 			fprintf(stderr,
 				"Usage: %s [--socket path] [--group gid] "
 				"[--workers N] [--job-timeout-ms N] [--idle-timeout sec] [--dma-heap path] [--runtime-lib lib] "
-				"[--tflite-lib lib] [--mvpu-lib lib] "
-				"[--graph-lib lib] [--edma-lib lib] "
-				"[--disable-mvpu] [--no-dmabuf-fd]\n", argv[0]);
+				"[--graph-lib lib] [--edma-lib lib] [--no-dmabuf-fd]\n", argv[0]);
 			return 2;
 		}
 	}

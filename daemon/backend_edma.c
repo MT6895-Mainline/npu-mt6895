@@ -167,9 +167,11 @@ static struct edma_api g_edma;
 static int resolve_edma(void)
 {
 
-	void *mdw = dlopen("libapu_mdw.so", RTLD_NOW | RTLD_GLOBAL);
+	void *mdw = dlopen("libapu_mdw.so.2", RTLD_NOW | RTLD_GLOBAL);
+	if (!mdw)
+		mdw = dlopen("libapu_mdw.so", RTLD_NOW | RTLD_GLOBAL);
 	if (!mdw) {
-		fprintf(stderr, "npud: dlopen libapu_mdw.so failed: %s\n", dlerror());
+		fprintf(stderr, "npud: dlopen libapu_mdw.so.2 failed: %s\n", dlerror());
 		return NPU_ERR_BACKEND;
 	}
 	void *edma = dlopen(g_cfg.edma_lib, RTLD_NOW | RTLD_GLOBAL);

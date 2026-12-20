@@ -23,8 +23,6 @@ enum npu_msg_type {
 	NPU_MSG_ALLOC        = 2,
 	NPU_MSG_RUN          = 3,
 	NPU_MSG_CLOSE        = 4,
-	NPU_MSG_CL_BUILD     = 5, /* Compiles OpenCL C source fd into MVPU kernel session */
-	NPU_MSG_CL_RUN       = 6, /* Launches MVPU OpenCL kernel session with DMA-BUF args */
 	NPU_MSG_CAPS         = 7, /* Returns struct npu_caps */
 	NPU_MSG_OPEN_FD      = 8, /* One model fd and optional inline options */
 	NPU_MSG_SUBMIT       = 9, /* Async enqueue of inference job; returns job_id */
@@ -123,28 +121,16 @@ static inline void npu_decode_opts(struct npu_open_opts *dst,
 	memcpy(dst->compile_opts, src->compile_opts, sizeof(dst->compile_opts));
 }
 
-struct npu_cl_launch {
-	uint32_t gsz[3];                      /* Global work size (1D/2D/3D) */
-	uint32_t scalars[NPU_CL_MAX_SCALARS]; /* Trailing 32-bit scalar kernel args */
-	uint32_t buf_modes;                   /* 2 bits per buffer fd (NPU_CL_BUF_*) */
-	uint32_t repeat;
-	struct {
-		uint64_t offset, bytes;
-	} ranges[NPU_MAX_IO];
-};
-
 struct npu_req {
 	uint32_t magic;
 	uint32_t version;
 	uint32_t type;       /* enum npu_msg_type */
-	uint32_t flags;      /* format, work_dim, eventfd request or infinite wait */
+	uint32_t flags;      /* format, eventfd request or infinite wait */
 	uint64_t session_id;
 	uint64_t alloc_bytes;/* payload length, allocation size or WAIT timeout */
-	uint32_t num_inputs; /* For CL_RUN: buffer arg count */
-	uint32_t num_outputs;/* For CL_RUN: 32-bit scalar arg count */
+	uint32_t num_inputs;
+	uint32_t num_outputs;
 	union {
-		char model_id[NPU_MAX_NAME];
-		struct npu_cl_launch cl;
 		struct npu_wire_opts opts;
 		struct npu_edma_desc edma;
 		uint64_t job_id; /* WAIT: session_id identifies the submitting session. */
@@ -180,7 +166,7 @@ struct npu_resp {
 
 /* SOCK_SEQPACKET frames the payload. Validate its exact length on both ends
  * before reading any optional fields. The structs are receive capacities. */
-#define NPU_REQ_HEADER  offsetof(struct npu_req, model_id)
+#define NPU_REQ_HEADER  offsetof(struct npu_req, opts)
 #define NPU_RESP_HEADER offsetof(struct npu_resp, profile)
 #define NPU_OPEN_RESULT offsetof(struct npu_resp_info, dmabuf_mode)
 #define NPU_INFO_BASE   offsetof(struct npu_resp_info, tensors)
@@ -191,12 +177,6 @@ static inline size_t npu_req_bytes(const struct npu_req *r)
 	switch (r->type) {
 	case NPU_MSG_OPEN_FD:    return len + (r->alloc_bytes ? sizeof(r->opts) : 0);
 	case NPU_MSG_GRAPH_OPEN: return len + (r->flags ? sizeof(r->opts) : 0);
-	case NPU_MSG_CL_BUILD:   return len + sizeof(r->model_id);
-	case NPU_MSG_CL_RUN:
-		if (r->num_inputs > NPU_MAX_IO)
-			return 0;
-		return len + offsetof(struct npu_cl_launch, ranges) +
-		       r->num_inputs * sizeof(r->cl.ranges[0]);
 	case NPU_MSG_EDMA_RUN:   return len + sizeof(r->edma);
 	case NPU_MSG_WAIT:
 	case NPU_MSG_CANCEL:     return len + sizeof(r->job_id);
@@ -222,22 +202,20 @@ static inline size_t npu_resp_bytes(const struct npu_resp *r, size_t available)
 		return len + NPU_INFO_BASE +
 		       (r->info.num_inputs + r->info.num_outputs) * sizeof(r->info.tensors[0]);
 	case NPU_MSG_OPEN_FD:
-	case NPU_MSG_GRAPH_OPEN:
-	case NPU_MSG_CL_BUILD:  return len + NPU_OPEN_RESULT;
-	case NPU_MSG_CAPS:      return len + sizeof(r->caps);
-	case NPU_MSG_SUBMIT:    return len + sizeof(r->job_id);
+	case NPU_MSG_GRAPH_OPEN: return len + NPU_OPEN_RESULT;
+	case NPU_MSG_CAPS:       return len + sizeof(r->caps);
+	case NPU_MSG_SUBMIT:     return len + sizeof(r->job_id);
 	case NPU_MSG_RUN:
 	case NPU_MSG_WAIT:
-	case NPU_MSG_CL_RUN:
-	case NPU_MSG_EDMA_RUN:  return len + sizeof(r->profile);
-	default:                return len;
+	case NPU_MSG_EDMA_RUN:   return len + sizeof(r->profile);
+	default:                 return len;
 	}
 }
 
-/* Both the bionic daemon and glibc client must agree on these layouts. */
-_Static_assert(sizeof(struct npu_req) == 352, "request");
+/* Client and daemon must agree on these layouts. */
+_Static_assert(sizeof(struct npu_req) == 336, "request");
 _Static_assert(sizeof(struct npu_resp) == 3936, "response");
-_Static_assert(sizeof(struct npu_caps) == 104, "capabilities");
+_Static_assert(sizeof(struct npu_caps) == 84, "capabilities");
 _Static_assert(sizeof(struct npu_tensor_desc) == 112, "tensor descriptor");
 _Static_assert(sizeof(struct npu_edma_desc) == 44, "EDMA descriptor");
 _Static_assert(sizeof(struct npu_wire_opts) == 296, "open options");
