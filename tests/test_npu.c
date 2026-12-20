@@ -14,7 +14,8 @@
 #include "npu_mt6895.h"
 
 int test_backends(npu_ctx *ctx);
-int test_mvpu_overlap(npu_ctx *ctx, npu_inference *infer, const struct npu_model_info *info);
+int test_mvpu_overlap(npu_ctx *ctx, npu_inference *infer, const int *inputs, size_t ni,
+		      const int *outputs, size_t no);
 
 static void dmabuf_sync(int fd, uint64_t flags)
 {
@@ -23,9 +24,8 @@ static void dmabuf_sync(int fd, uint64_t flags)
 		;
 }
 
-static uint64_t fnv1a(const uint8_t *data, size_t len)
+static uint64_t fnv1a(uint64_t h, const uint8_t *data, size_t len)
 {
-	uint64_t h = 14695981039346656037ULL;
 	for (size_t i = 0; i < len; i++) {
 		h ^= data[i];
 		h *= 1099511628211ULL;
@@ -33,53 +33,80 @@ static uint64_t fnv1a(const uint8_t *data, size_t len)
 	return h;
 }
 
-static int fill_and_run(npu_ctx *ctx, npu_inference *infer, const struct npu_model_info *info,
+struct tensor_io {
+	int fds[2 * NPU_MAX_IO];
+	void *data[2 * NPU_MAX_IO];
+	size_t capacity[2 * NPU_MAX_IO];
+	size_t count;
+};
+
+static void release_io(struct tensor_io *io)
+{
+	for (size_t i = 0; i < io->count; i++) {
+		munmap(io->data[i], io->capacity[i]);
+		close(io->fds[i]);
+	}
+}
+
+static int alloc_io(npu_ctx *ctx, const struct npu_model_info *info, struct tensor_io *io)
+{
+	for (uint32_t i = 0; i < info->num_inputs + info->num_outputs; i++) {
+		const struct npu_tensor_desc *t = i < info->num_inputs ?
+			&info->inputs[i] : &info->outputs[i - info->num_inputs];
+		io->capacity[i] = npu_tensor_storage_bytes(t);
+		if (npu_alloc_dmabuf(ctx, io->capacity[i], &io->fds[i]))
+			return -1;
+		io->data[i] = mmap(NULL, io->capacity[i], PROT_READ | PROT_WRITE, MAP_SHARED, io->fds[i], 0);
+		if (io->data[i] == MAP_FAILED) {
+			close(io->fds[i]);
+			return -1;
+		}
+		io->count++;
+	}
+	return 0;
+}
+
+static int fill_and_run(struct tensor_io *io, npu_inference *infer, const struct npu_model_info *info,
 			uint8_t fill_byte, uint64_t *out_hash, uint64_t *out_us)
 {
-	int in_fd = -1, out_fd = -1;
-	size_t in_sz = (size_t)info->inputs[0].bytes;
-	size_t out_sz = (size_t)info->outputs[0].bytes;
-	if (npu_alloc_dmabuf(ctx, npu_tensor_storage_bytes(&info->inputs[0]), &in_fd) != NPU_OK ||
-	    npu_alloc_dmabuf(ctx, npu_tensor_storage_bytes(&info->outputs[0]), &out_fd) != NPU_OK)
-		return -1;
-	void *pi = mmap(NULL, in_sz, PROT_READ | PROT_WRITE, MAP_SHARED, in_fd, 0);
-	void *po = mmap(NULL, out_sz, PROT_READ | PROT_WRITE, MAP_SHARED, out_fd, 0);
-	if (pi == MAP_FAILED || po == MAP_FAILED)
-		return -1;
-	dmabuf_sync(in_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-	/* DLA often omits dtype. The fallback pattern 0x3f3f3f3f is finite
-	 * and nonzero both as FP32 and as two FP16 values. */
-	if (fill_byte && info->inputs[0].dtype == NPU_DTYPE_FP32) {
-		for (size_t i = 0; i < in_sz / sizeof(float); i++)
-			((float *)pi)[i] = (float)(i % 256) / 256.0f;
-	} else if (fill_byte && info->inputs[0].dtype == NPU_DTYPE_UINT8) {
-		for (size_t i = 0; i < in_sz; i++)
-			((uint8_t *)pi)[i] = (uint8_t)i;
-	} else {
-		memset(pi, fill_byte, in_sz);
+	uint32_t ni = info->num_inputs;
+	for (size_t i = 0; i < io->count; i++) {
+		dmabuf_sync(io->fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
+		memset(io->data[i], i < ni ? 0 : 0xaa, io->capacity[i]);
+		if (i < ni && fill_byte) {
+			/* Distinct input ramps make swapped or skipped operands visible. */
+			const struct npu_tensor_desc *t = &info->inputs[i];
+			if (t->dtype == NPU_DTYPE_FP32) {
+				for (size_t j = 0; j < t->bytes / sizeof(float); j++)
+					((float *)io->data[i])[j] = (float)((j + 17 * i) % 256) / 256.0f;
+			} else if (t->dtype == NPU_DTYPE_UINT8) {
+				for (size_t j = 0; j < t->bytes; j++)
+					((uint8_t *)io->data[i])[j] = (uint8_t)(j + 17 * i);
+			} else {
+				memset(io->data[i], fill_byte, t->bytes);
+			}
+		}
+		dmabuf_sync(io->fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 	}
-	dmabuf_sync(in_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
 
-	/* Poison output buffer to prove server clears/overwrites it completely. */
-	dmabuf_sync(out_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
-	memset(po, 0xaa, out_sz);
-	dmabuf_sync(out_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-
-	struct npu_profile profile = {0};
-	int rc = npu_run(infer, &in_fd, 1, &out_fd, 1, &profile);
-	if (!rc && (profile.flags & ~NPU_PROFILE_DIRECT) != (NPU_PROFILE_QUEUE | NPU_PROFILE_TRANSFER | NPU_PROFILE_EXEC))
-		rc = NPU_ERR_PROTO;
+	struct npu_profile profile;
+	int rc = npu_run(infer, io->fds, ni, io->fds + ni, info->num_outputs, &profile);
+	/* These same buffers will be reused by the other client. */
+	while (rc == NPU_ERR_TIMEOUT)
+		rc = npu_wait(infer, npu_pending_job(infer), -1, &profile);
+	if (rc)
+		return rc;
+	if ((profile.flags & ~NPU_PROFILE_DIRECT) != (NPU_PROFILE_QUEUE | NPU_PROFILE_TRANSFER | NPU_PROFILE_EXEC))
+		return NPU_ERR_PROTO;
 	*out_us = profile.exec_us;
-	if (rc == NPU_OK) {
-		dmabuf_sync(out_fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-		*out_hash = fnv1a(po, out_sz);
-		dmabuf_sync(out_fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+	uint64_t hash = 14695981039346656037ULL;
+	for (size_t i = ni; i < io->count; i++) {
+		dmabuf_sync(io->fds[i], DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+		hash = fnv1a(hash, io->data[i], info->outputs[i - ni].bytes);
+		dmabuf_sync(io->fds[i], DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 	}
-	munmap(pi, in_sz);
-	munmap(po, out_sz);
-	close(in_fd);
-	close(out_fd);
-	return rc;
+	*out_hash = hash;
+	return NPU_OK;
 }
 
 int main(int argc, char **argv)
@@ -127,26 +154,36 @@ int main(int argc, char **argv)
 	       model_path, info.num_inputs, info.num_outputs,
 	       info.inputs[0].bytes, info.outputs[0].bytes);
 
-	/* Bad buffer size test */
-	int tiny = -1, out_ok = -1;
-	if (npu_alloc_dmabuf(c1, 4096, &tiny) == NPU_OK &&
-	    npu_alloc_dmabuf(c1, npu_tensor_storage_bytes(&info.outputs[0]), &out_ok) == NPU_OK) {
-		int rc = npu_run(s1, &tiny, 1, &out_ok, 1, NULL);
-		if (rc != NPU_ERR_SIZE) {
-			fprintf(stderr, "FAIL: expected NPU_ERR_SIZE, got %d (%s)\n", rc, npu_strerror(rc));
-			fails++;
-		} else {
-			printf("PASS: undersized input rejected (%s)\n", npu_strerror(rc));
-		}
-		close(tiny);
-		close(out_ok);
+	struct tensor_io io = {0};
+	if (alloc_io(c1, &info, &io)) {
+		fprintf(stderr, "FAIL: allocate model buffers\n");
+		release_io(&io);
+		npu_dla_close(model1);
+		npu_disconnect(c1);
+		return 1;
 	}
+	/* An empty FD is undersized even for a sub-page tensor. Keep every
+	 * other tensor in the request so that size validation is reached. */
+	int tiny = memfd_create("empty-input", MFD_CLOEXEC);
+	int original = io.fds[0];
+	io.fds[0] = tiny;
+	if (tiny < 0 || npu_run(s1, io.fds, info.num_inputs, io.fds + info.num_inputs,
+				info.num_outputs, NULL) != NPU_ERR_SIZE) {
+		fprintf(stderr, "FAIL: expected NPU_ERR_SIZE for undersized input\n");
+		fails++;
+	} else {
+		printf("PASS: undersized input rejected\n");
+	}
+	io.fds[0] = original;
+	if (tiny >= 0)
+		close(tiny);
 
 	/* Determinism + input sensitivity + second client isolation */
 	uint64_t h0_a = 0, h0_b = 0, h1 = 0, t0 = 0, t1 = 0, t2 = 0;
-	if (fill_and_run(c1, s1, &info, 0x00, &h0_a, &t0) != NPU_OK) {
+	if (fill_and_run(&io, s1, &info, 0x00, &h0_a, &t0) != NPU_OK) {
 		fprintf(stderr, "FAIL: client1 zeros run\n");
 		fails++;
+		goto done;
 	} else if (npu_get_info(s1, &info) != NPU_OK ||
 		   info.dmabuf_mode == NPU_DMABUF_UNKNOWN) {
 		fprintf(stderr, "FAIL: unknown DMA-BUF path after inference\n");
@@ -162,10 +199,13 @@ int main(int argc, char **argv)
 		fprintf(stderr, "FAIL: client2 open %s\n", model_path);
 		fails++;
 	} else {
-		if (fill_and_run(c2, s2, &info, 0x00, &h0_b, &t1) != NPU_OK ||
-		    fill_and_run(c2, s2, &info, 0x3f, &h1, &t2) != NPU_OK) {
+		if (fill_and_run(&io, s2, &info, 0x00, &h0_b, &t1) != NPU_OK ||
+		    fill_and_run(&io, s2, &info, 0x3f, &h1, &t2) != NPU_OK) {
 			fprintf(stderr, "FAIL: client2 run\n");
 			fails++;
+			npu_dla_close(model2);
+			npu_disconnect(c2);
+			goto done;
 		} else {
 			printf("c1_zero=%#018" PRIx64 " (%" PRIu64 " us) c2_zero=%#018" PRIx64 " (%" PRIu64 " us) c2_pattern=%#018" PRIx64 " (%" PRIu64 " us)\n",
 			       h0_a, t0, h0_b, t1, h1, t2);
@@ -184,14 +224,18 @@ int main(int argc, char **argv)
 
 	/* Original client session must still work after peer disconnect. */
 	uint64_t h0_c = 0, t3 = 0;
-	if (fill_and_run(c1, s1, &info, 0x00, &h0_c, &t3) != NPU_OK || h0_c != h0_a) {
+	if (fill_and_run(&io, s1, &info, 0x00, &h0_c, &t3) != NPU_OK || h0_c != h0_a) {
 		fprintf(stderr, "FAIL: post-disconnect run\n");
 		fails++;
+		goto done;
 	} else {
 		printf("PASS: post-disconnect run matches (%" PRIu64 " us)\n", t3);
 	}
 
-	fails += test_mvpu_overlap(c1, s1, &info);
+	fails += test_mvpu_overlap(c1, s1, io.fds, info.num_inputs,
+				   io.fds + info.num_inputs, info.num_outputs);
+done:
+	release_io(&io);
 	npu_dla_close(model1);
 
 	fails += test_backends(c1);

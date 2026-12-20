@@ -49,7 +49,8 @@ static int sync_buf(int fd, uint64_t flags)
 
 /* Exercise independent devices on one client context. A small model may
  * finish first, so completion order is diagnostic, not a timing assertion. */
-int test_mvpu_overlap(npu_ctx *ctx, npu_inference *infer, const struct npu_model_info *info)
+int test_mvpu_overlap(npu_ctx *ctx, npu_inference *infer, const int *inputs, size_t ni,
+		      const int *outputs, size_t no)
 {
 	struct npu_caps caps;
 	if (npu_get_caps(ctx, &caps))
@@ -58,19 +59,13 @@ int test_mvpu_overlap(npu_ctx *ctx, npu_inference *infer, const struct npu_model
 		puts("SKIP: optional MVPU unavailable");
 		return 0;
 	}
-	struct test_buf src = { .fd = -1 }, dst = { .fd = -1 }, vec = { .fd = -1 };
+	struct test_buf vec = { .fd = -1 };
 	const char *source = "__kernel void inc(__global int *v) { v[get_global_id(0)] += 1; }";
 	npu_cl_kernel *kernel = npu_cl_build(ctx, "inc", source);
 	int failed = 1;
-	if (!kernel || alloc_buf(ctx, &src, npu_tensor_storage_bytes(&info->inputs[0])) ||
-	    alloc_buf(ctx, &dst, npu_tensor_storage_bytes(&info->outputs[0])) ||
-	    alloc_buf(ctx, &vec, 1024 * sizeof(int32_t)))
+	if (!kernel || alloc_buf(ctx, &vec, 1024 * sizeof(int32_t)))
 		goto done;
-	if (sync_buf(src.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE))
-		goto done;
-	memset(src.data, 0, src.size);
-	if (sync_buf(src.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE) ||
-	    sync_buf(vec.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE))
+	if (sync_buf(vec.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE))
 		goto done;
 	int32_t *values = vec.data;
 	for (int i = 0; i < 1024; i++)
@@ -86,7 +81,7 @@ int test_mvpu_overlap(npu_ctx *ctx, npu_inference *infer, const struct npu_model
 	if (npu_cl_run(kernel, &desc, NULL))
 		goto done;
 	uint64_t job;
-	if (npu_submit(infer, &src.fd, 1, &dst.fd, 1, &job, NULL))
+	if (npu_submit(infer, inputs, ni, outputs, no, &job, NULL))
 		goto done;
 	int launch = npu_cl_run(kernel, &desc, &cl);
 	int rc = npu_wait(infer, job, 0, &dla);
@@ -110,8 +105,6 @@ done:
 			npu_strerror(npu_last_error(ctx)));
 	npu_cl_release(kernel);
 	free_buf(&vec);
-	free_buf(&dst);
-	free_buf(&src);
 	return failed;
 }
 

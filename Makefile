@@ -43,7 +43,7 @@ $(BUILD_DIR)/test-npu: tests/test_npu.c tests/test_backends.c $(BUILD_DIR)/libnp
 	$(HOST_CC) $(CFLAGS) -pthread tests/test_npu.c tests/test_backends.c $(BUILD_DIR)/libnpu-mt6895.a -lm -o $@
 
 COMMON_HEADERS := daemon/common.h daemon/job.h $(IPC_HEADERS)
-DAEMON_HEADERS := daemon/npud_internal.h daemon/scheduler.h $(COMMON_HEADERS)
+DAEMON_HEADERS := daemon/npud_internal.h daemon/neuron_abi.h daemon/scheduler.h $(COMMON_HEADERS)
 COMMON_SRCS := daemon/job.c daemon/ipc.c
 DAEMON_SRCS := daemon/npud.c $(COMMON_SRCS) daemon/models.c daemon/inference.c \
 	       daemon/scheduler.c daemon/backend_neuron.c \
@@ -63,7 +63,7 @@ test-headers: $(PUBLIC_HEADERS) tests/test_headers.c
 	$(CXX) -x c++ -std=c++17 -Wall -Wextra -Werror -Iinclude -fsyntax-only tests/test_headers.c
 
 test: test-headers $(BUILD_DIR)/test-unit $(BUILD_DIR)/test-npud $(BUILD_DIR)/test-mvpud \
-      $(BUILD_DIR)/test-client.so $(BUILD_DIR)/mock-neuron.so $(BUILD_DIR)/mock-mvpu.so
+      $(BUILD_DIR)/test-client.so $(BUILD_DIR)/mock-neuron.so $(BUILD_DIR)/mock-neuron_v6.so $(BUILD_DIR)/mock-mvpu.so
 	$(BUILD_DIR)/test-unit
 	timeout 20s python3 tests/test_rpc.py "$(BUILD_DIR)"
 
@@ -76,8 +76,10 @@ $(BUILD_DIR)/test-client.so: lib/npu_client.c $(PUBLIC_HEADERS) $(IPC_HEADERS) |
 $(BUILD_DIR)/test-mvpud: $(MVPUD_SRCS) daemon/mvpud_internal.h $(COMMON_HEADERS) | $(BUILD_DIR)
 	cc $(CFLAGS) -Iinternal -pthread $(MVPUD_SRCS) -ldl -o $@
 
+$(BUILD_DIR)/mock-neuron.so $(BUILD_DIR)/mock-neuron_v6.so: daemon/neuron_abi.h
+
 $(BUILD_DIR)/mock-%.so: tests/mock_%.c | $(BUILD_DIR)
-	cc $(CFLAGS) -shared -fPIC $< -o $@
+	cc $(CFLAGS) -pthread -shared -fPIC $< -o $@
 
 $(BUILD_DIR)/test-unit: tests/test_unit.c daemon/scheduler.c daemon/job.c $(DAEMON_HEADERS) lib/npu_client.c $(PUBLIC_HEADERS) | $(BUILD_DIR)
 	cc $(CFLAGS) -Iinternal -pthread tests/test_unit.c daemon/scheduler.c daemon/job.c lib/npu_client.c -o $@

@@ -12,12 +12,28 @@ extern "C" {
 #endif
 
 struct npu_scheduler;
+struct npu_completion;
+
+/* A start function returns a terminal status or NPU_PENDING. In the latter
+ * case it must complete exactly once, possibly before start itself returns.
+ * Cleanup always runs off the vendor callback thread. */
+#define NPU_PENDING 1
+/* One native request executing and at most one waiting per instance. */
+#define NPU_ASYNC_DEPTH 2
+
+struct npu_job {
+	int (*start)(void *arg, struct npu_profile *profile, struct npu_completion *done);
+	void (*cleanup)(void *arg);
+	void *arg;
+};
+
+void npu_sched_complete(struct npu_completion *done, int status);
 
 #define NPU_SCHED_RESOURCES 64
 
 int npu_sched_cancel(struct npu_scheduler *sched, int client, uint64_t session, uint64_t id);
 
-/* Start a worker pool with a shared queue. One active job per resource. */
+/* Limit active inferences. Serialize calls into each backend instance. */
 struct npu_scheduler *npu_sched_create(size_t max_jobs, size_t workers, uint32_t timeout_ms);
 
 /* Expire queued work independently of blocked workers. False indicates a

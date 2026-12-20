@@ -12,6 +12,8 @@ int npu_cl_run(npu_cl_kernel *kernel, const struct npu_cl_launch_desc *desc,
 void npu_cl_release(npu_cl_kernel *kernel);
 ```
 
+After `mvpud` restarts, keep the context, release any stale kernel and call `npu_cl_build` again. A stale release frees the local handle without touching any kernel on the replacement connection. See [connection handling](API.md#connection--diagnostics).
+
 ## Limits & Argument Rules
 
 | Item | Limit / Rule |

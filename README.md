@@ -34,7 +34,7 @@ DLA and Graph models own an `npu_inference` view for `npu_get_info`, `npu_run`, 
 - `daemon/ipc.c`: `SOCK_SEQPACKET` + `SCM_RIGHTS`, shared by both daemons
 - `daemon/models.c` manages inference sessions and the model registry. `daemon/inference.c` handles DMA-BUF allocation, options and metadata.
 - `daemon/job.c` runs synchronous device jobs under independent locks.
-- `daemon/scheduler.c`: two inference workers by default, per-instance serialization, priority scheduling, queued cancellation and eventfd notification
+- `daemon/scheduler.c` manages admission, priority, cancellation and eventfd notification. The DLA backend submits direct DMA-BUF requests to the RuntimeV2 queue.
 - `daemon/backend_{neuron,graph,edma}.c`: lazy-loaded NeuroPilot 6 backends
 - `daemon/backend_mvpu.c`: stock MVPU OpenCL 1.2 + Batch backend (`mvpud`)
 - `tests/test_unit.c`: scheduler and ABI tests

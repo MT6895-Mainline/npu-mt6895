@@ -15,38 +15,13 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "neuron_abi.h"
 #include "npud_internal.h"
-
-struct nr_tensor {
-	void  *buffer;
-	size_t length;
-	int    fd;
-};
-
-struct nr_request {
-	struct nr_tensor *inputs;
-	struct nr_tensor *outputs;
-};
 
 typedef int (*nr_size_fn)(void *, uint64_t, size_t *);
 typedef int (*nr_rank_fn)(void *, uint64_t, uint32_t *);
 typedef int (*nr_dims_fn)(void *, uint64_t, uint32_t *);
-_Static_assert(sizeof(struct nr_tensor) == 24 && sizeof(struct nr_request) == 16,
-	       "ARM64 Neuron Runtime V2 ABI required");
-
-/* MediaTek Neuron Runtime V2 QoSOptions (32 bytes, verified via ldp q0, q1). */
-struct nr_qos_options {
-	uint8_t  preference;
-	uint8_t  priority;
-	uint8_t  boost_value;
-	uint8_t  pad[5];
-	uint32_t deadline;
-	uint32_t abort_time;
-	uint32_t max_fps;
-	uint32_t min_fps;
-	uint8_t  reserved[8];
-};
-_Static_assert(sizeof(struct nr_qos_options) == 32, "QoSOptions must be 32 bytes");
+typedef int (*nr_dtype_fn)(void *, uint64_t, uint32_t *);
 
 struct nr_api {
 	void *so;
@@ -58,12 +33,15 @@ struct nr_api {
 	nr_size_fn output_size;
 	nr_size_fn input_padded_size;
 	nr_size_fn output_padded_size;
+	nr_dtype_fn input_dtype;
+	nr_dtype_fn output_dtype;
 	nr_rank_fn input_rank;
 	nr_rank_fn output_rank;
 	nr_dims_fn input_padded_dims;
 	nr_dims_fn output_padded_dims;
 	int  (*set_qos)(void *, const struct nr_qos_options *);
 	int  (*run)(void *, struct nr_request);
+	int  (*enqueue)(void *, struct nr_async_request, uint64_t *);
 };
 
 static struct nr_api g_nr;
@@ -73,6 +51,15 @@ struct dla_instance {
 	int fd;
 	void *runtime;
 	enum dla_mode { DLA_UNTESTED, DLA_DIRECT_FD, DLA_MAPPED_FD, DLA_CPU } mode;
+};
+
+/* RuntimeV2 borrows both IOBuffer arrays through callback completion. */
+struct dla_job {
+	struct inference_job base;
+	struct npu_completion *done;
+	struct npu_profile *profile;
+	uint64_t started_at;
+	struct nr_tensor tensors[];
 };
 
 static int ensure_neuron_loaded(void)
@@ -92,12 +79,15 @@ static int ensure_neuron_loaded(void)
 	g_nr.output_size        = must_sym(so, "NeuronRuntimeV2_getOutputSize");
 	g_nr.input_padded_size  = dlsym(so, "NeuronRuntimeV2_getInputPaddedSize");
 	g_nr.output_padded_size = dlsym(so, "NeuronRuntimeV2_getOutputPaddedSize");
+	g_nr.input_dtype        = dlsym(so, "NeuronRuntimeV2_getInputDataType");
+	g_nr.output_dtype       = dlsym(so, "NeuronRuntimeV2_getOutputDataType");
 	g_nr.input_rank         = dlsym(so, "NeuronRuntimeV2_getInputRank");
 	g_nr.output_rank        = dlsym(so, "NeuronRuntimeV2_getOutputRank");
 	g_nr.input_padded_dims  = dlsym(so, "NeuronRuntimeV2_getInputPaddedDimensions");
 	g_nr.output_padded_dims = dlsym(so, "NeuronRuntimeV2_getOutputPaddedDimensions");
 	g_nr.set_qos            = dlsym(so, "NeuronRuntimeV2_setQoSOption");
 	g_nr.run                = must_sym(so, "NeuronRuntimeV2_run");
+	g_nr.enqueue            = dlsym(so, "NeuronRuntimeV2_enqueue");
 	if (!g_nr.create || !g_nr.release || !g_nr.get_inputs ||
 	    !g_nr.get_outputs || !g_nr.input_size || !g_nr.output_size || !g_nr.run) {
 		dlclose(so);
@@ -129,6 +119,8 @@ struct npu_backend_caps neuron_caps(void)
 		caps.options |= NPU_OPT_BOOST_HINT | NPU_OPT_LOW_LATENCY;
 	if (g_nr.input_padded_size || g_nr.output_padded_size)
 		caps.metadata |= NPU_TENSOR_PADDED_BYTES;
+	if (g_nr.input_dtype || g_nr.output_dtype)
+		caps.metadata |= NPU_TENSOR_DTYPE;
 	if (g_nr.input_rank || g_nr.output_rank)
 		caps.metadata |= NPU_TENSOR_RANK;
 	if ((g_nr.input_rank && g_nr.input_padded_dims) ||
@@ -140,14 +132,17 @@ struct npu_backend_caps neuron_caps(void)
 static void apply_neuron_qos(void *rt, const struct npu_open_opts *opts,
 			     struct npu_option_status *status)
 {
-	if (!g_nr.set_qos || !(status->requested & (NPU_OPT_PRIORITY | NPU_OPT_LOW_LATENCY | NPU_OPT_BOOST_HINT)))
+	const uint32_t settings = NPU_OPT_PRIORITY | NPU_OPT_LOW_LATENCY | NPU_OPT_BOOST_HINT;
+	if (!g_nr.set_qos || !(status->requested & settings))
 		return;
-	struct nr_qos_options qos = {0};
-	qos.preference = (opts->flags & NPU_OPT_LOW_LATENCY) ? 2u : 0u;
-	qos.priority = vendor_priority(opts->priority);
-	qos.boost_value = (opts->boost_hint >= 1 && opts->boost_hint <= 100)
-			  ? (uint8_t)opts->boost_hint : 100u;
-	/* The vendor deadline has no verified mapping to a hard timeout. */
+	/* RuntimeV2 uses LOW/MED/HIGH = 0/1/2. The scheduler has resolved
+	 * DEFAULT to MEDIUM. Preference 2 is the SDK turbo hint. */
+	struct nr_qos_options qos = {
+		.preference = (opts->flags & NPU_OPT_LOW_LATENCY) ? 2u : 0u,
+		.priority = status->effective.priority - NPU_PRIO_LOW,
+		.boost_value = opts->boost_hint ? (uint8_t)opts->boost_hint : 100u,
+		.delayed_power_off_ms = -1,
+	};
 	int qrc = g_nr.set_qos(rt, &qos);
 	if (qrc == 0) {
 		status->applied |= NPU_OPT_BOOST_HINT | NPU_OPT_LOW_LATENCY;
@@ -157,9 +152,32 @@ static void apply_neuron_qos(void *rt, const struct npu_open_opts *opts,
 		fprintf(stderr, "npud: NeuronRuntimeV2_setQoSOption returned %d\n", qrc);
 }
 
+/* Map only the RuntimeAPIDataType values representable by the public API. */
+static uint32_t nr_dtype(uint32_t type)
+{
+	switch (type) {
+	case 11: return NPU_DTYPE_INT8;
+	case 13: return NPU_DTYPE_INT16;
+	case 14: return NPU_DTYPE_INT32;
+	case 21: return NPU_DTYPE_UINT8;
+	case 23: return NPU_DTYPE_UINT16;
+	case 30: return NPU_DTYPE_FP16;
+	case 31: return NPU_DTYPE_FP32;
+	default: return NPU_DTYPE_UNKNOWN;
+	}
+}
+
 static void fill_nr_tensor_meta(void *rt, size_t idx, bool is_input,
 				struct npu_tensor_desc *desc)
 {
+	nr_dtype_fn get_dtype = is_input ? g_nr.input_dtype : g_nr.output_dtype;
+	uint32_t type = 0;
+	if (get_dtype && get_dtype(rt, idx, &type) == 0) {
+		desc->dtype = nr_dtype(type);
+		if (desc->dtype != NPU_DTYPE_UNKNOWN)
+			desc->flags |= NPU_TENSOR_DTYPE;
+	}
+
 	size_t padded = 0;
 	nr_size_fn psize = is_input ? g_nr.input_padded_size : g_nr.output_padded_size;
 	if (psize && psize(rt, idx, &padded) == 0 && padded >= desc->bytes) {
@@ -195,7 +213,7 @@ static int load_dla(struct dla_instance *dla, const struct npu_open_opts *opts)
 		return status;
 
 	void *rt = NULL;
-	int rc = g_nr.create(path, 1, &rt, 2);
+	int rc = g_nr.create(path, 1, &rt, NPU_ASYNC_DEPTH);
 	if (rc != 0 || !rt) {
 		fprintf(stderr, "npud: NeuronRuntimeV2_create(%s) failed (%d)\n", path, rc);
 		return NPU_ERR_BACKEND;
@@ -247,6 +265,7 @@ static int load_dla(struct dla_instance *dla, const struct npu_open_opts *opts)
 
 	m->num_inputs = (uint32_t)ni;
 	m->num_outputs = (uint32_t)no;
+	m->job_size = sizeof(struct dla_job) + (ni + no) * sizeof(struct nr_tensor);
 	dla->runtime = rt;
 	fprintf(stderr, "npud: loaded model '%s' (%u in, %u out)\n",
 		path, m->num_inputs, m->num_outputs);
@@ -270,14 +289,26 @@ static int timed_run(void *rt, struct nr_request req, struct npu_profile *profil
 	return rc;
 }
 
-static int run_dla(struct model_instance *m, const int *fds, size_t nfds,
-		   struct npu_profile *profile)
+static void finish_dla(uint64_t id, void *opaque, int status)
 {
+	(void)id; /* Vendor IDs are local to the runtime and can start at zero. */
+	struct dla_job *job = opaque;
+	job->profile->exec_us = now_us() - job->started_at;
+	if (!status)
+		job->profile->flags |= NPU_PROFILE_DIRECT;
+	npu_sched_complete(job->done, status ? NPU_ERR_BACKEND : NPU_OK);
+}
+
+static int start_dla(struct inference_job *base, struct npu_profile *profile,
+		     struct npu_completion *done)
+{
+	struct dla_job *job = (struct dla_job *)base;
+	struct model_instance *m = base->model;
 	struct dla_instance *dla = (struct dla_instance *)m;
-	void *mapped[NPU_MAX_IO * 2] = {0};
-	size_t map_len[NPU_MAX_IO * 2] = {0};
-	struct nr_tensor in_t[NPU_MAX_IO] = {0};
-	struct nr_tensor out_t[NPU_MAX_IO] = {0};
+	const int *fds = base->fds;
+	size_t nfds = base->nfds;
+	struct nr_tensor *in_t = job->tensors;
+	struct nr_tensor *out_t = in_t + m->num_inputs;
 
 	for (uint32_t i = 0; i < m->num_inputs; i++) {
 		in_t[i].length = (size_t)m->inputs[i].bytes;
@@ -288,11 +319,23 @@ static int run_dla(struct model_instance *m, const int *fds, size_t nfds,
 		out_t[i].fd = fds[m->num_inputs + i];
 	}
 
-	int rc = -1;
 	profile->flags |= NPU_PROFILE_EXEC | NPU_PROFILE_TRANSFER;
 
-	/* The scheduler serializes runs per instance. INFO may read in parallel. */
+	/* Probe once with run so an unsupported import can try mapped/CPU
+	 * buffers. Never replay an asynchronous submission on failure. */
 	enum dla_mode mode = dla->mode, used = mode;
+	if (mode == DLA_DIRECT_FD && g_nr.enqueue) {
+		struct nr_async_request req = { in_t, out_t, finish_dla, job };
+		uint64_t id;
+		job->done = done;
+		job->profile = profile;
+		job->started_at = now_us();
+		return g_nr.enqueue(dla->runtime, req, &id) ? NPU_ERR_BACKEND : NPU_PENDING;
+	}
+
+	int rc = -1;
+	void *mapped[NPU_MAX_IO * 2] = {0};
+	size_t map_len[NPU_MAX_IO * 2] = {0};
 	struct nr_request nreq = { in_t, out_t };
 	if (mode == DLA_UNTESTED || mode == DLA_DIRECT_FD) {
 		used = DLA_DIRECT_FD;
@@ -336,9 +379,10 @@ static int run_dla(struct model_instance *m, const int *fds, size_t nfds,
 	if (rc == 0 && mode == DLA_UNTESTED) {
 		dla->mode = used;
 		atomic_store(&m->dmabuf_mode, used == DLA_CPU ? NPU_DMABUF_COPY : NPU_DMABUF_DIRECT);
-		fprintf(stderr, "npud: NeuronRuntimeV2 DMA-BUF path: %s\n",
+		fprintf(stderr, "npud: NeuronRuntimeV2 DMA-BUF path: %s (%s)\n",
 			used == DLA_DIRECT_FD ? "direct fd" :
-			used == DLA_MAPPED_FD ? "mapped fd" : "CPU mapping");
+			used == DLA_MAPPED_FD ? "mapped fd" : "CPU mapping",
+			used == DLA_DIRECT_FD && g_nr.enqueue ? "enqueue" : "run");
 	}
 	unmap_dmabuf_tensors(nfds, mapped, map_len);
 	return rc ? NPU_ERR_BACKEND : NPU_OK;
@@ -356,7 +400,7 @@ static void destroy_dla(struct model_instance *m)
 
 static const struct model_ops dla_ops = {
 	.backend = NPU_BACKEND_DLA,
-	.run = run_dla,
+	.start = start_dla,
 	.destroy = destroy_dla,
 };
 

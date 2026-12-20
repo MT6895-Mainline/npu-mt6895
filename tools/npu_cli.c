@@ -179,7 +179,15 @@ int main(int argc, char **argv)
 				use_opts = 1;
 				idx += 2;
 			} else if (!strcmp(argv[idx], "--boost") && idx + 1 < argc) {
-				opts.boost_hint = (uint32_t)strtoul(argv[idx + 1], NULL, 10);
+				const char *value = argv[idx + 1];
+				char *end;
+				unsigned long boost = strtoul(value, &end, 10);
+				if (*value < '0' || *value > '9' || *end || !boost || boost > 100) {
+					usage(argv[0]);
+					rc = 2;
+					goto out;
+				}
+				opts.boost_hint = (uint32_t)boost;
 				use_opts = 1;
 				idx += 2;
 			} else if (!strcmp(argv[idx], "--async")) {

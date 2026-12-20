@@ -16,6 +16,8 @@ Pass NULL to `npu_connect()` to use `/run/npu-mt6895/npu.sock`. If the call retu
 
 Each context has independent RPC streams for `npud` and `mvpud`. An MVPU launch can run on another thread during a blocking DLA or Graph call on the same context. Within one stream each request waits for the preceding reply. Use separate contexts for concurrent blocking calls on the same stream or to keep last-error reporting independent. Serialize access to an individual handle. Release all handles and finish all calls before disconnecting. Each daemon accepts up to 32 connections.
 
+After an MVPU daemon restart, `npu_get_caps` and `npu_cl_build` can reconnect on the existing context. Release old kernels and rebuild them. A launch interrupted by connection loss can return `NPU_ERR_IO`. Once the connection is invalidated, old kernel IDs return `NPU_ERR_INVALID_SESSION`, even if the new daemon reuses the same numbers. Launches are never replayed automatically. DLA and Graph handles on the other stream remain valid.
+
 The first `npu_get_caps()` resolves the required runtime functions. `caps.backends` reports the available backends. `caps.flags` is the union of their features. Inspect `caps.dla`, `caps.graph`, `caps.mvpu` and `caps.edma` individually.
 
 | Per-backend field | How to use it |
@@ -36,9 +38,11 @@ Use the returned limits for resource planning. Connections to the same daemon sh
 | `max_jobs` | 64 | Queued, running and completed inference jobs with uncollected results |
 | `max_workers` | 2 by default | Concurrent DLA and Graph inferences in the shared scheduler |
 
-The daemon starts two inference workers by default. Set `npud --workers N` (1–64) to change the pool size. `npu_get_caps()` reports the configured count in `max_workers`. The vendor runtime controls placement on the two MDLA cores. EDMA serializes calls independently.
+The default limit is two active inferences across DLA and Graph. Set `npud --workers N` (1–64) to change it. `npu_get_caps()` reports the limit in `max_workers`. The first inference starts one dispatch thread. The daemon adds threads as needed up to the configured limit. The vendor runtime controls placement on the two MDLA cores. EDMA serializes calls independently.
 
-Workers can run different model instances concurrently. Jobs sharing a model instance execute one at a time, including across sessions and connections. A job waiting for its instance stays queued and cancelable. The worker can pick another eligible job. To run the same model concurrently, open separate sessions with `NPU_OPT_NO_CACHE`, provide separate output buffers and submit to both before waiting. Private instances use additional memory and model slots.
+- **DLA** uses `NeuronRuntimeV2_run` for the first DMA-BUF import probe. After direct FD import succeeds, `NeuronRuntimeV2_enqueue` can accept up to two jobs per shared runtime within the global limit. The runtime has one execution thread and can queue the next request. Each job retains its own descriptors and buffers through completion. An enqueue or callback error ends that job with `NPU_ERR_BACKEND`.
+- **Graph**, mapped or CPU-backed DLA transfers, and DLA libraries without `enqueue` use synchronous calls. They execute one job at a time per instance.
+- **Sharing** applies across sessions and connections. Use separate output buffers for outstanding jobs. To request independent runtimes for the same model, open separate sessions with `NPU_OPT_NO_CACHE`. Private instances use additional memory and model slots.
 
 ## Models and inference views
 
@@ -74,7 +78,7 @@ The path is opened by the client. A TFLite file returns `NPU_ERR_UNSUPPORTED`. C
 | `NPU_TENSOR_LAYOUT` | Explicit `layout` as `NPU_LAYOUT_*` |
 | `NPU_TENSOR_QUANTIZATION` | Per-tensor `scale` and `zero_point`, including zero. Real value = (code − zero_point) × scale. |
 
-The K50 DLA library provides separate logical and padded sizes. It exposes an input rank and padded dimensions but lacks an output rank and reliable dtype, quantization and layout getters. Those fields remain unknown. Graph uses the supplied JSON metadata.
+The K50 NeuroPilot 6 runtime reports input and output ranks, padded sizes and dimensions, and data types when the corresponding getters succeed. An absent getter or an unrepresentable type leaves its validity bit clear. Padded dimensions describe storage. Logical shape, layout and quantization remain unknown for DLA. Graph uses the supplied JSON metadata.
 
 ### Querying the DMA-BUF path
 
@@ -106,7 +110,7 @@ Pass NULL for backend defaults. Otherwise zero-initialize the structure and set 
 
 ### Checking applied settings
 
-`npu_get_info()` returns `info.options.requested`, `applied` and `ignored` as masks. Read `info.options.effective` for accepted values and scheduler priority. `vendor_priority` is zero when no vendor priority was confirmed.
+`npu_get_info()` returns `info.options.requested`, `applied` and `ignored` as masks. Read `info.options.effective` for accepted values and scheduler priority. `vendor_priority` records the raw priority accepted by the vendor setter. The DLA runtime uses 0, 1 and 2 for low, medium and high. The Graph adapter uses 90, 100 and 110. Zero also denotes an unconfirmed vendor setting. Use `effective.priority` for scheduler priority. A successful setter confirms that the vendor accepted a hint. It does not measure the resulting clock speed or latency.
 
 To require a setting, include its flag or the corresponding field bit (`NPU_OPT_PRIORITY`, `NPU_OPT_BOOST_HINT` or `NPU_OPT_COMPILE_OPTS`) in `required`. A required bit without a matching request returns `NPU_ERR_PROTO`. If the backend cannot apply a required setting, model creation fails with `NPU_ERR_UNSUPPORTED`.
 
@@ -129,7 +133,7 @@ return rc;
 | Backend | Available settings |
 | --- | --- |
 | All inference sessions | Scheduler priority and private instances. |
-| DLA | Boost and low latency when the vendor QoS setter is available. |
+| DLA | Boost and low latency when the vendor QoS setter is available. Low latency requests the SDK turbo hint. Without an explicit boost request the setter uses 100. |
 | Graph | Neuron with an optional compiler string. Priority also goes to the vendor when available. |
 
 The scheduler treats default priority as medium. Backends translate API priorities to vendor QoS values internally. Passing 90, 100 or 110 to the API returns `NPU_ERR_PROTO`.
@@ -168,7 +172,7 @@ int npu_wait(npu_inference *infer, uint64_t job_id, int timeout_ms,
 
 - `NPU_ERR_TIMEOUT` means the wait ended. **Keep the buffers untouched.** After a synchronous timeout obtain the job ID with `npu_pending_job(infer)`. Call `npu_wait` on that ID until you collect a terminal result. Another synchronous run on that session returns `NPU_ERR_BUSY` while the result is pending. For asynchronous jobs retain the original ID.
 - `NPU_ERR_EXPIRED` is a terminal result. The job exceeded the queue limit before execution. It releases its references and signals any eventfd. Collect it once, just like a canceled job.
-- A running vendor call keeps its model, buffers and worker until it returns. If it still has not returned 30 seconds beyond the daemon limit measured from execution start, the watchdog terminates the daemon. All connections are lost. Discard in-flight buffers, reconnect and reopen sessions. Systemd socket activation can launch a new process. A standalone daemon must be restarted by its supervisor.
+- An active job keeps its model and buffers until the synchronous call returns or the native completion callback arrives. If the job is still active 30 seconds beyond the daemon limit measured from dispatch, the watchdog terminates the daemon. All connections are lost. Discard in-flight buffers, reconnect and reopen sessions. Systemd socket activation can launch a new process. A standalone daemon must be restarted by its supervisor.
 - SIGTERM and SIGINT allow five seconds to drain before forced shutdown. This is a process-level fallback. It cannot guarantee recovery from an uninterruptible kernel or firmware fault.
 
 ### Completion and cancellation
@@ -195,7 +199,7 @@ close(fd);
 return rc;
 ```
 
-Cancel from the submitting session. A successful `npu_cancel` prevents the queued job from running, releases its resources and signals the eventfd. Collect the final `NPU_ERR_CANCELED` result with `npu_wait` to free its slot. Running jobs return `NPU_ERR_BUSY` and keep executing. Finished jobs return `NPU_ERR_ALREADY_DONE` and retain their results. Closing a model detaches outstanding work. An eventfd remains usable as a completion signal after detach.
+Cancel from the submitting session. A successful `npu_cancel` prevents the queued job from running, releases its resources and signals the eventfd. Collect the final `NPU_ERR_CANCELED` result with `npu_wait` to free its slot. Cancellation returns `NPU_ERR_BUSY` once dispatch starts, including while a job waits inside the vendor queue. With `--workers 1`, subsequent jobs stay cancelable until the active job finishes. Finished jobs return `NPU_ERR_ALREADY_DONE` and retain their results. Closing a model detaches outstanding work. An eventfd remains usable as a completion signal after detach.
 
 ### Profiling
 
@@ -203,7 +207,7 @@ Pass a `struct npu_profile *` to `npu_run`, `npu_wait`, `npu_cl_run` or `npu_edm
 
 | Backend | `queue_us` | `transfer_us` | `exec_us` |
 | --- | --- | --- | --- |
-| DLA | Scheduler wait | CPU synchronization on the fallback path | All vendor run attempts, including initial probing |
+| DLA | Scheduler wait | CPU synchronization on the fallback path | Time from enqueue to callback, including native queue wait, or the sum of synchronous run attempts during probing and fallback |
 | Graph | Scheduler wait | Zero for FD binding | Compute |
 | MVPU | MVPU device lock wait | Staged transfers and CPU synchronization | Complete kernel or batch |
 | EDMA | Backend lock wait | Zero for direct imports | Sum of device command runs, including the requested copy or transform |

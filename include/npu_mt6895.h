@@ -61,10 +61,12 @@ int npu_wait(npu_inference *infer, uint64_t job_id, int timeout_ms,
 	     struct npu_profile *profile);
 
 /* Cancel a queued job. Collect NPU_ERR_CANCELED via npu_wait.
- * A running job returns NPU_ERR_BUSY and a finished job NPU_ERR_ALREADY_DONE. */
+ * Dispatch starts the busy interval, including time in the vendor queue.
+ * Active jobs return NPU_ERR_BUSY and finished jobs NPU_ERR_ALREADY_DONE. */
 int npu_cancel(npu_inference *infer, uint64_t job_id);
 
-/* Compile an OpenCL 1.2 kernel for MVPU (transparently routed to mvpud). */
+/* Build reconnects to mvpud after a restart. Release and rebuild any
+ * kernels from the previous connection. Launches are never replayed. */
 npu_cl_kernel *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *source);
 
 /* Each buffer argument needs a nonzero byte length and a byte offset.

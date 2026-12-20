@@ -7,15 +7,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-struct nr_tensor {
-	void *data;
-	size_t len;
-	int fd;
-};
-
-struct nr_request {
-	struct nr_tensor *inputs, *outputs;
-};
+#include "../daemon/neuron_abi.h"
 
 struct mock_runtime {
 	int runs;

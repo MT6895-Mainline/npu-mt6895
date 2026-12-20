@@ -27,7 +27,7 @@ struct mvpu_config g_cfg = {
 	.mvpu_lib    = "libmvpu_runtime.so",
 };
 
-static volatile sig_atomic_t g_stop;
+static _Atomic sig_atomic_t g_stop;
 static pthread_mutex_t g_mvpu_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned int g_idle_sec = 30;
 static _Atomic int g_active_clients;
@@ -77,8 +77,7 @@ static void handle_req(int cidx, int cfd, const struct npu_req *req, int *fds, s
 			.num_buffers = req->num_buffers, .num_scalars = req->num_scalars,
 			.fds = fds, .nfds = nfds,
 		};
-		struct npu_job job = { .run = mvpu_run, .arg = &launch };
-		resp.status = npu_job_serial(&g_mvpu_mu, job, &resp.profile);
+		resp.status = npu_job_serial(&g_mvpu_mu, mvpu_run, &launch, &resp.profile);
 		break;
 	}
 	case NPU_MSG_CLOSE:

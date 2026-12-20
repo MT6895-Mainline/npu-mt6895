@@ -37,8 +37,9 @@ struct job_arg {
 	int *gate_release;
 };
 
-static int record_job(void *arg, struct npu_profile *profile)
+static int record_job(void *arg, struct npu_profile *profile, struct npu_completion *done)
 {
+	(void)done;
 	struct job_arg *j = (struct job_arg *)arg;
 	if (j->gate_started) {
 		pthread_mutex_lock(&j->rec->mu);
@@ -73,7 +74,7 @@ static void record_cleanup(void *arg)
 
 static struct npu_job test_job(struct job_arg *arg)
 {
-	return (struct npu_job){ .run = record_job, .cleanup = record_cleanup, .arg = arg };
+	return (struct npu_job){ .start = record_job, .cleanup = record_cleanup, .arg = arg };
 }
 
 static void test_abi_and_hash(void)
@@ -316,6 +317,79 @@ static void test_parallel_models(void)
 	printf("PASS: test_parallel_models\n");
 }
 
+static int defer_job(void *arg, struct npu_profile *profile, struct npu_completion *done)
+{
+	(void)profile;
+	int fd = *(int *)arg;
+	assert(write(fd, &done, sizeof(done)) == sizeof(done));
+	return NPU_PENDING;
+}
+
+static void *complete_later(void *arg)
+{
+	struct npu_completion *done;
+	int fd = *(int *)arg;
+	assert(read(fd, &done, sizeof(done)) == sizeof(done));
+	npu_sched_complete(done, NPU_OK);
+	return NULL;
+}
+
+static void test_async_completion(void)
+{
+	int pipefd[2];
+	assert(!pipe(pipefd));
+	struct npu_job async = { .start = defer_job, .arg = &pipefd[1] };
+	struct order_rec rec = { .mu = PTHREAD_MUTEX_INITIALIZER };
+	pthread_cond_t gate = PTHREAD_COND_INITIALIZER;
+	int started = 0, release = 0;
+	struct job_arg blocked = {
+		.rec = &rec, .gate_started = &started, .gate_release = &release, .gate_cv = &gate,
+	};
+	struct npu_scheduler *s = npu_sched_create(4, 2, 5000);
+	assert(s);
+	uint64_t first, second, third;
+	struct npu_completion *done;
+	assert(!npu_sched_submit(s, 1, 11, 0, 1, async, &first, NULL));
+	assert(read(pipefd[0], &done, sizeof(done)) == sizeof(done));
+	assert(!npu_sched_maintain(s, UINT64_MAX));
+	assert(!npu_sched_submit(s, 1, 11, 1, 1, test_job(&blocked), &second, NULL));
+	pthread_mutex_lock(&rec.mu);
+	while (!started)
+		pthread_cond_wait(&gate, &rec.mu);
+	pthread_mutex_unlock(&rec.mu);
+
+	/* Both slots count against the global limit. A blocked synchronous
+	 * call must not prevent queue expiry or a native completion. */
+	assert(!npu_sched_submit(s, 1, 11, 2, 1, async, &third, NULL));
+	assert(npu_sched_maintain(s, now_us() + 6000000));
+	int status;
+	assert(!npu_sched_wait(s, 1, 11, third, 0, &status, NULL) && status == NPU_ERR_EXPIRED);
+	npu_sched_complete(done, NPU_ERR_BACKEND);
+	assert(!npu_sched_wait(s, 1, 11, first, 2000, &status, NULL) && status == NPU_ERR_BACKEND);
+	pthread_mutex_lock(&rec.mu);
+	release = 1;
+	pthread_cond_broadcast(&gate);
+	pthread_mutex_unlock(&rec.mu);
+	assert(!npu_sched_wait(s, 1, 11, second, 2000, NULL, NULL));
+
+	/* Shutdown drains detached vendor work, including the final eventfd. */
+	pthread_t callback;
+	int event_fd;
+	assert(!npu_sched_submit(s, 1, 11, 2, 1, async, &third, &event_fd));
+	npu_sched_detach_client(s, 1);
+	assert(!pthread_create(&callback, NULL, complete_later, &pipefd[0]));
+	npu_sched_destroy(s);
+	assert(!pthread_join(callback, NULL));
+	uint64_t count;
+	assert(read(event_fd, &count, sizeof(count)) == sizeof(count) && count == 1);
+	close(event_fd);
+	close(pipefd[0]);
+	close(pipefd[1]);
+	pthread_cond_destroy(&gate);
+	pthread_mutex_destroy(&rec.mu);
+	printf("PASS: test_async_completion\n");
+}
+
 static void test_session_close(void)
 {
 	struct order_rec rec = { .mu = PTHREAD_MUTEX_INITIALIZER };
@@ -369,6 +443,7 @@ int main(void)
 	test_priority_and_fifo();
 	test_detach_and_timeout();
 	test_parallel_models();
+	test_async_completion();
 	test_session_close();
 	printf("ALL UNIT TESTS PASSED\n");
 	return 0;

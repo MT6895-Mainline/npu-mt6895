@@ -26,6 +26,7 @@ struct channel {
 
 struct npu_ctx {
 	struct channel npu, mvpu;
+	uint64_t mvpu_generation; /* protected by mvpu.mu */
 	char mvpu_sock[sizeof(((struct sockaddr_un *)0)->sun_path)];
 	_Atomic int last_err;
 };
@@ -44,7 +45,6 @@ int npu_last_error(const npu_ctx *ctx)
 
 struct session {
 	npu_ctx *ctx;
-	struct channel *channel;
 	uint64_t id;
 };
 
@@ -65,11 +65,17 @@ struct npu_graph_model {
 
 struct npu_cl_kernel {
 	struct session session;
+	uint64_t generation;
 };
 
-static int exchange(int sfd, const struct npu_req *req, const int *tx_fds, size_t tx_nfds,
-		struct npu_resp *resp, int *out_fd)
+/* Caller owns channel->mu. A peer disconnect invalidates the stream.
+ * A server-side NPU_ERR_IO or a bad local buffer FD does not. */
+static int exchange(struct channel *channel, const struct npu_req *req,
+		    const int *tx_fds, size_t tx_nfds, struct npu_resp *resp, int *out_fd)
 {
+	int sfd = channel->fd;
+	if (sfd < 0)
+		return NPU_ERR_IO;
 	size_t len = npu_req_bytes(req);
 	if (!len)
 		return NPU_ERR_PROTO;
@@ -94,8 +100,11 @@ static int exchange(int sfd, const struct npu_req *req, const int *tx_fds, size_
 	do {
 		n = sendmsg(sfd, &tx_msg, MSG_NOSIGNAL);
 	} while (n < 0 && errno == EINTR);
-	if (n != (ssize_t)len)
+	if (n != (ssize_t)len) {
+		if (n < 0 && (errno == EPIPE || errno == ECONNRESET || errno == ENOTCONN))
+			goto disconnected;
 		return NPU_ERR_IO;
+	}
 
 	struct iovec rx_iov = { .iov_base = resp, .iov_len = sizeof(*resp) };
 	char rx_cbuf[CMSG_SPACE(sizeof(int) * 4)];
@@ -109,7 +118,7 @@ static int exchange(int sfd, const struct npu_req *req, const int *tx_fds, size_
 		n = recvmsg(sfd, &rx_msg, MSG_CMSG_CLOEXEC);
 	} while (n < 0 && errno == EINTR);
 	if (n <= 0)
-		return NPU_ERR_IO;
+		goto disconnected;
 
 	/* ALLOC and SUBMIT may return one descriptor. Drain SCM_RIGHTS even
 	 * on a truncated or malformed packet so no descriptors leak. */
@@ -142,13 +151,18 @@ static int exchange(int sfd, const struct npu_req *req, const int *tx_fds, size_
 	else if (fd >= 0)
 		close(fd);
 	return rc;
+
+disconnected:
+	close(sfd);
+	channel->fd = -1;
+	return NPU_ERR_IO;
 }
 
 static int xfer(struct channel *channel, const struct npu_req *req, const int *fds,
 		size_t nfds, struct npu_resp *resp, int *out_fd)
 {
 	pthread_mutex_lock(&channel->mu);
-	int rc = exchange(channel->fd, req, fds, nfds, resp, out_fd);
+	int rc = exchange(channel, req, fds, nfds, resp, out_fd);
 	pthread_mutex_unlock(&channel->mu);
 	return rc;
 }
@@ -228,14 +242,46 @@ static void derive_mvpu_sock(char *dst, size_t dst_sz, const char *npu_sock)
 		snprintf(dst, dst_sz, "%.*s/mvpu.sock", (int)dir_len, npu_sock);
 }
 
-static bool ensure_mvpu(npu_ctx *ctx)
+/* Only discovery and compilation can start a new MVPU session. Never
+ * replay a launch or send an old kernel ID over a replacement connection. */
+static int mvpu_xfer(npu_ctx *ctx, npu_cl_kernel *kernel, const struct npu_req *req,
+		     const int *fds, size_t nfds, struct npu_resp *resp)
 {
-	pthread_mutex_lock(&ctx->mvpu.mu);
-	if (ctx->mvpu.fd < 0)
-		ctx->mvpu.fd = connect_sock(ctx->mvpu_sock);
-	bool ready = ctx->mvpu.fd >= 0;
-	pthread_mutex_unlock(&ctx->mvpu.mu);
-	return ready;
+	struct channel *ch = &ctx->mvpu;
+	bool bound = req->type == NPU_MSG_CL_RUN || req->type == NPU_MSG_CLOSE;
+	pthread_mutex_lock(&ch->mu);
+	int rc = NPU_ERR_INVALID_SESSION;
+	if (bound && (ch->fd < 0 || kernel->generation != ctx->mvpu_generation))
+		goto done;
+
+	/* Retry once if mvpud exited since the last successful RPC. */
+	bool retry = !bound && ch->fd >= 0;
+	for (;;) {
+		if (ch->fd < 0) {
+			ch->fd = connect_sock(ctx->mvpu_sock);
+			if (ch->fd < 0) {
+				switch (errno) {
+				case EBUSY: rc = NPU_ERR_BUSY; break;
+				case ENOENT: case ECONNREFUSED: rc = NPU_ERR_UNSUPPORTED; break;
+				case EPROTO: rc = NPU_ERR_PROTO; break;
+				default: rc = NPU_ERR_IO; break;
+				}
+				break;
+			}
+			ctx->mvpu_generation++;
+		}
+		rc = exchange(ch, req, fds, nfds, resp, NULL);
+		if (!retry || ch->fd >= 0)
+			break;
+		retry = false;
+	}
+	if (rc == NPU_OK && req->type == NPU_MSG_CL_BUILD) {
+		kernel->generation = ctx->mvpu_generation;
+		kernel->session = (struct session){ ctx, resp->kernel_id };
+	}
+done:
+	pthread_mutex_unlock(&ch->mu);
+	return rc;
 }
 
 npu_ctx *npu_connect(const char *sock_path)
@@ -275,7 +321,8 @@ void npu_disconnect(npu_ctx *ctx)
 		return;
 	if (ctx->mvpu.fd >= 0)
 		close(ctx->mvpu.fd);
-	close(ctx->npu.fd);
+	if (ctx->npu.fd >= 0)
+		close(ctx->npu.fd);
 	pthread_mutex_destroy(&ctx->mvpu.mu);
 	pthread_mutex_destroy(&ctx->npu.mu);
 	free(ctx);
@@ -292,18 +339,13 @@ int npu_get_caps(npu_ctx *ctx, struct npu_caps *out)
 	if (rc != NPU_OK)
 		return set_err(ctx, rc);
 	*out = resp.caps;
-	if (ensure_mvpu(ctx)) {
-		struct npu_req mreq;
-		struct npu_resp mresp;
-		init_req(&mreq, NPU_MSG_CAPS);
-		if (xfer(&ctx->mvpu, &mreq, NULL, 0, &mresp, NULL) == NPU_OK &&
-		    (mresp.caps.backends & NPU_BACKEND_MVPU_CL)) {
-			out->backends |= NPU_BACKEND_MVPU_CL;
-			out->flags |= mresp.caps.mvpu.flags;
-			out->mvpu_cores = mresp.caps.mvpu_cores;
-			out->max_wg_size = mresp.caps.max_wg_size;
-			out->mvpu = mresp.caps.mvpu;
-		}
+	if (mvpu_xfer(ctx, NULL, &req, NULL, 0, &resp) == NPU_OK &&
+	    (resp.caps.backends & NPU_BACKEND_MVPU_CL)) {
+		out->backends |= NPU_BACKEND_MVPU_CL;
+		out->flags |= resp.caps.mvpu.flags;
+		out->mvpu_cores = resp.caps.mvpu_cores;
+		out->max_wg_size = resp.caps.max_wg_size;
+		out->mvpu = resp.caps.mvpu;
 	}
 	return set_err(ctx, NPU_OK);
 }
@@ -319,7 +361,7 @@ static int open_inference(npu_ctx *ctx, npu_inference *infer, const struct npu_r
 	    !info->num_outputs || info->num_outputs > NPU_MAX_IO)
 		return set_err(ctx, NPU_ERR_PROTO);
 	*infer = (npu_inference) {
-		.session = { ctx, &ctx->npu, info->session_id },
+		.session = { ctx, info->session_id },
 		.num_inputs = info->num_inputs,
 		.num_outputs = info->num_outputs,
 	};
@@ -462,7 +504,7 @@ static void close_session(struct session *s)
 	struct npu_resp resp;
 	init_req(&req, NPU_MSG_CLOSE);
 	req.session_id = s->id;
-	set_err(s->ctx, xfer(s->channel, &req, NULL, 0, &resp, NULL));
+	set_err(s->ctx, xfer(&s->ctx->npu, &req, NULL, 0, &resp, NULL));
 }
 
 void npu_dla_close(npu_dla_model *model)
@@ -484,7 +526,12 @@ void npu_graph_close(npu_graph_model *model)
 void npu_cl_release(npu_cl_kernel *kernel)
 {
 	if (kernel) {
-		close_session(&kernel->session);
+		npu_ctx *ctx = kernel->session.ctx;
+		struct npu_req req;
+		struct npu_resp resp;
+		init_req(&req, NPU_MSG_CLOSE);
+		req.session_id = kernel->session.id;
+		set_err(ctx, mvpu_xfer(ctx, kernel, &req, NULL, 0, &resp));
 		free(kernel);
 	}
 }
@@ -498,7 +545,7 @@ int npu_get_info(const npu_inference *infer, struct npu_model_info *info)
 	struct npu_resp resp;
 	init_req(&req, NPU_MSG_INFO);
 	req.session_id = infer->session.id;
-	int rc = xfer(infer->session.channel, &req, NULL, 0, &resp, NULL);
+	int rc = xfer(&infer->session.ctx->npu, &req, NULL, 0, &resp, NULL);
 	if (rc != NPU_OK)
 		return set_err(infer->session.ctx, rc);
 	const struct npu_resp_info *src = &resp.info;
@@ -548,11 +595,6 @@ npu_cl_kernel *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *s
 		errno = E2BIG;
 		return NULL;
 	}
-	if (!ensure_mvpu(ctx)) {
-		set_err(ctx, NPU_ERR_UNSUPPORTED);
-		errno = ENOENT;
-		return NULL;
-	}
 	int mfd = source_fd("npu-cl-src", source, len);
 	if (mfd < 0) {
 		set_err(ctx, NPU_ERR_IO);
@@ -564,7 +606,7 @@ npu_cl_kernel *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *s
 	strncpy(req.kernel_name, kernel_name, sizeof(req.kernel_name) - 1);
 	npu_cl_kernel *kernel = malloc(sizeof(*kernel));
 	struct npu_resp resp;
-	int rc = kernel ? xfer(&ctx->mvpu, &req, &mfd, 1, &resp, NULL) : NPU_ERR_NOMEM;
+	int rc = kernel ? mvpu_xfer(ctx, kernel, &req, &mfd, 1, &resp) : NPU_ERR_NOMEM;
 	close(mfd);
 	if (!rc && !resp.kernel_id)
 		rc = NPU_ERR_PROTO;
@@ -573,7 +615,6 @@ npu_cl_kernel *npu_cl_build(npu_ctx *ctx, const char *kernel_name, const char *s
 		free(kernel);
 		return NULL;
 	}
-	kernel->session = (struct session){ ctx, &ctx->mvpu, resp.kernel_id };
 	return kernel;
 }
 
@@ -610,7 +651,7 @@ int npu_cl_run(npu_cl_kernel *kernel, const struct npu_cl_launch_desc *desc,
 		req.cl.buf_modes |= b->mode << (2 * i);
 	}
 	memcpy(req.cl.scalars, desc->scalars, sizeof(uint32_t) * desc->num_scalars);
-	int rc = xfer(kernel->session.channel, &req, fds, desc->num_buffers, &resp, NULL);
+	int rc = mvpu_xfer(kernel->session.ctx, kernel, &req, fds, desc->num_buffers, &resp);
 	if (rc == NPU_OK && profile)
 		*profile = resp.profile;
 	return set_err(kernel->session.ctx, rc);
@@ -642,7 +683,7 @@ static int inference(npu_inference *infer, uint32_t type, const int *in_fds, siz
 	req.num_inputs = (uint32_t)num_in;
 	req.num_outputs = (uint32_t)num_out;
 	req.flags = event_fd != NULL;
-	int rc = xfer(infer->session.channel, &req, fds, num_in + num_out, &resp, event_fd);
+	int rc = xfer(&infer->session.ctx->npu, &req, fds, num_in + num_out, &resp, event_fd);
 	if (rc == NPU_ERR_TIMEOUT && type == NPU_MSG_RUN)
 		infer->pending = resp.job_id;
 	if (rc == NPU_OK && job_id)
@@ -682,7 +723,7 @@ int npu_wait(npu_inference *infer, uint64_t job_id, int timeout_ms,
 	req.job_id = job_id;
 	req.flags = timeout_ms < 0 ? 1u : 0u;
 	req.alloc_bytes = timeout_ms < 0 ? 0u : (uint64_t)(uint32_t)timeout_ms;
-	int rc = xfer(infer->session.channel, &req, NULL, 0, &resp, NULL);
+	int rc = xfer(&infer->session.ctx->npu, &req, NULL, 0, &resp, NULL);
 	if (job_id == infer->pending && rc != NPU_ERR_TIMEOUT && rc != NPU_ERR_IO)
 		infer->pending = 0;
 	if (rc == NPU_OK && profile)
@@ -699,7 +740,7 @@ int npu_cancel(npu_inference *infer, uint64_t job_id)
 	init_req(&req, NPU_MSG_CANCEL);
 	req.session_id = infer->session.id;
 	req.job_id = job_id;
-	return set_err(infer->session.ctx, xfer(infer->session.channel, &req, NULL, 0, &resp, NULL));
+	return set_err(infer->session.ctx, xfer(&infer->session.ctx->npu, &req, NULL, 0, &resp, NULL));
 }
 
 const char *npu_strerror(int err)

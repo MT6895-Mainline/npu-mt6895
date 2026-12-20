@@ -22,7 +22,9 @@ Debian app (glibc, video group, no sudo)
 /dev/apusys (mtk-apusys.ko) → APU firmware → MDLA×2 / EDMA / MVPU×1
 ```
 
-DLA and Graph models expose borrowed inference views. Their jobs share the priority scheduler in `npud`, with one running job per compiled instance. EDMA uses a separate device lock. OpenCL kernels execute in `mvpud` with a separate socket and device lock. Even a fully occupied inference worker pool leaves MVPU available. The two daemons share job and transport code.
+DLA and Graph models expose borrowed inference views. Both use the same bounded job table in `npud`. After probing direct DMA-BUF import, the DLA backend can submit up to two requests per instance to the native RuntimeV2 queue. Completion callbacks record results. Daemon threads release buffers and model references before notifying clients. Graph and synchronous DLA paths run one job at a time per instance.
+
+EDMA uses a separate device lock. OpenCL kernels execute in `mvpud` with a separate socket and device lock. MVPU remains available even when all inference slots are occupied.
 
 ## Key Properties
 

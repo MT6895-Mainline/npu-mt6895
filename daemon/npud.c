@@ -36,7 +36,7 @@ struct npud_config g_cfg = {
 	.job_timeout_ms = DEFAULT_JOB_TIMEOUT_MS,
 };
 
-static volatile sig_atomic_t g_stop;
+static _Atomic sig_atomic_t g_stop;
 
 static void on_signal(int sig)
 {
@@ -93,16 +93,10 @@ done:
 	send_resp(cfd, req->type, &resp, NULL, 0);
 }
 
-struct inference_job {
-	struct model_instance *model;
-	size_t nfds;
-	int fds[NPU_MAX_IO * 2];
-};
-
-static int run_inference(void *arg, struct npu_profile *profile)
+static int start_inference(void *arg, struct npu_profile *profile, struct npu_completion *done)
 {
 	struct inference_job *job = arg;
-	return job->model->ops->run(job->model, job->fds, job->nfds, profile);
+	return job->model->ops->start(job, profile, done);
 }
 
 static void release_inference(void *arg)
@@ -162,21 +156,20 @@ static void handle_submit(int cidx, int cfd, const struct npu_req *req,
 			goto fail;
 		}
 	}
-	struct inference_job *j = calloc(1, sizeof(*j));
+	struct inference_job *j = calloc(1, m->job_size);
 	if (!j) {
 		init_resp(&resp, NPU_ERR_NOMEM);
 		goto fail;
 	}
 	j->model = m;
 	j->nfds = nfds;
-	for (size_t i = 0; i < nfds; i++)
-		j->fds[i] = fds[i];
+	memcpy(j->fds, fds, nfds * sizeof(*fds));
 
 	int prio = m->options.effective.priority;
 	int event_fd = -1;
 	uint64_t job_id = 0;
 	retain_model(m);
-	struct npu_job job = { .run = run_inference, .cleanup = release_inference, .arg = j };
+	struct npu_job job = { .start = start_inference, .cleanup = release_inference, .arg = j };
 	int rc = npu_sched_submit(g_sched, cidx, s->owner.id, m->slot, prio, job,
 				  &job_id, req->flags ? &event_fd : NULL);
 	if (rc != NPU_OK) {
@@ -216,8 +209,7 @@ static void handle_request(int cidx, int cfd, const struct npu_req *req,
 		init_resp(&resp, NPU_ERR_FDS);
 		if (nfds == 2) {
 			struct edma_job transfer = { req->edma, fds[0], fds[1] };
-			struct npu_job job = { .run = edma_run, .arg = &transfer };
-			resp.status = npu_job_serial(&edma_mu, job, &resp.profile);
+			resp.status = npu_job_serial(&edma_mu, edma_run, &transfer, &resp.profile);
 		}
 		for (size_t i = 0; i < nfds; i++)
 			close(fds[i]);

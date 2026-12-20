@@ -183,7 +183,7 @@ struct npu_option_status {
 	uint32_t requested;   /* NPU_OPT_* */
 	uint32_t applied;     /* scheduler or vendor accepted the setting */
 	uint32_t ignored;     /* optional settings not applied */
-	uint32_t vendor_priority; /* accepted vendor QoS value, zero if unconfirmed */
+	uint32_t vendor_priority; /* DLA 0/1/2, Graph 90/100/110. Also zero if unconfirmed. */
 	struct npu_open_opts effective; /* accepted settings and resolved runtime defaults */
 };
 

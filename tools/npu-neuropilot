@@ -306,12 +306,11 @@ def main():
     ps.add_argument("--json", action="store_true")
     pd = sub.add_parser("disable", aliases=["uninstall"], help="remove installed files")
     pd.add_argument("-y", "--yes", action="store_true")
-    pcomp = sub.add_parser("compile", help="compile .tflite to MDLA 3.0 .dla")
+    pcomp = sub.add_parser("compile", allow_abbrev=False, help="compile .tflite to MDLA 3.0 .dla")
     pcomp.add_argument("input")
     pcomp.add_argument("output")
     pcomp.add_argument("--num-mdla", type=int, default=2)
     pcomp.add_argument("--l1-size-kb", type=int, default=2048)
-    pcomp.add_argument("extra", nargs=argparse.REMAINDER)
     pr = sub.add_parser("run", help="run .dla via neuronrt")
     pr.add_argument("model")
     pr.add_argument("extra", nargs=argparse.REMAINDER)
@@ -325,7 +324,11 @@ def main():
         if not argv:
             return 0
 
-    args = p.parse_args(argv)
+    # Parse wrapper options on either side of the model paths. REMAINDER
+    # used to forward a second --num-mdla or --l1-size-kb after defaults.
+    args, extra = p.parse_known_args(argv)
+    if extra and args.cmd != "compile":
+        p.error(f"unrecognized arguments: {' '.join(extra)}")
     if args.cmd == "enable":
         return do_install(args.accept_license)
     if args.cmd == "update":
@@ -340,9 +343,11 @@ def main():
     if args.cmd in ("disable", "uninstall"):
         return cmd_disable(args.yes)
     if args.cmd == "compile":
+        if extra[:1] == ["--"]:
+            extra = extra[1:]
         return exec_tool("ncc-tflite", ["--arch=mdla3.0", f"--num-mdla={args.num_mdla}",
                                         f"--l1-size-kb={args.l1_size_kb}", "--relax-fp32",
-                                        "--opt-bw", *args.extra, args.input, "-d", args.output])
+                                        "--opt-bw", *extra, args.input, "-d", args.output])
     if args.cmd == "run":
         return exec_tool("neuronrt", ["-m", "hw", "-a", args.model, *args.extra])
     p.print_help()

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 build = Path(sys.argv[1]).resolve()
 os.environ.pop('NPU_MVPU_SOCK', None)
@@ -197,10 +198,10 @@ def check_backend_validation(ctx, src, dst):
     check(3, 64, 32, 0, 255, 12)
     check(3, 64, 31, 0, 0, 12, expected=-1)
 
-    def invalid(tensor, expected, op='RELU', output=1, opcode=0, operands=(0,)):
+    def invalid(tensor, expected, op='RELU', output=1, opcode=0, operands=(0,), **attrs):
         graph = dict(operator_codes=[dict(custom_code=op)], subgraphs=[dict(
             tensors=[tensor, tensor], inputs=[0], outputs=[output],
-            operators=[dict(opcode_index=opcode, inputs=operands, outputs=[1])])])
+            operators=[dict(opcode_index=opcode, inputs=operands, outputs=[1], **attrs)])])
         data = json.dumps(graph).encode()
         assert not open_graph(ctx, data, len(data), 0)
         assert last_error(ctx) == expected
@@ -215,6 +216,13 @@ def check_backend_validation(ctx, src, dst):
     invalid(dict(u8, scale=0), -1)
     invalid(dict(u8, zero_point=256), -1)
     invalid(u8, -1, op='LOGISTIC')
+    invalid(u8, -1, op='ADD', operands=(0,))
+    invalid(u8, -11, op='SOFTMAX', beta=2)
+    invalid(u8, -11, op='ADD', operands=(0, 0), builtin_options={'activation': 'RELU'})
+    invalid(dict(u8, buffer=1), -11)
+    invalid(dict(u8, data=[1, 2]), -11)
+    for name in ('CONV_2D', 'DEPTHWISE_CONV_2D', 'AVERAGE_POOL_2D', 'MAX_POOL_2D'):
+        invalid(u8, -11, op=name)
     print('PASS: backend validation')
 
 
@@ -458,6 +466,62 @@ class Launch(c.Structure):
                 ('scalars', u32 * 8), ('repeat', u32)]
 
 
+@contextmanager
+def mvpu_service(mvpu_sock):
+    with subprocess.Popen([build / 'test-mvpud', '--socket', mvpu_sock,
+                           '--mvpu-lib', build / 'mock-mvpu.so']) as mvpu:
+        try:
+            for _ in range(200):
+                if os.path.exists(mvpu_sock):
+                    yield
+                    return
+                assert mvpu.poll() is None
+                time.sleep(.01)
+            raise AssertionError('mvpud did not become ready')
+        finally:
+            mvpu.terminate()
+            assert mvpu.wait(timeout=3) == 0
+
+
+def exercise_mvpu_restart(ctx, mvpu_sock):
+    caps = Caps()
+    launch = Launch(dim=1, gsz=(1, 0, 0))
+    source = b'__kernel void ping(void) {}'
+
+    def build_ping():
+        kernel = cl_build(ctx, b'ping', source)
+        assert kernel and cl_run(kernel, c.byref(launch), None) == 0
+        return kernel
+
+    with mvpu_service(mvpu_sock):
+        old = build_ping()
+    # mvpud restarts its ID sequence at 1. Neither RUN nor CLOSE on
+    # an old handle may reach a fresh kernel with the same numeric ID.
+    for query_first in (True, False):
+        with mvpu_service(mvpu_sock):
+            if query_first:
+                assert get_caps(ctx, c.byref(caps)) == 0 and caps.backends & 2
+            new = build_ping()
+            assert cl_run(old, c.byref(launch), None) == -2
+            cl_release(old)
+            assert last_error(ctx) == -2
+            assert cl_run(new, c.byref(launch), None) == 0
+            old = new
+    # A failed launch must not be replayed. Future discovery and build
+    # calls can reconnect even if the service was initially unavailable.
+    assert cl_run(old, c.byref(launch), None) == -9
+    assert get_caps(ctx, c.byref(caps)) == 0 and not caps.backends & 2
+    assert not cl_build(ctx, b'ping', source) and last_error(ctx) == -11
+    with mvpu_service(mvpu_sock):
+        new = build_ping()
+        cl_release(old)
+        assert last_error(ctx) == -2
+        assert cl_run(new, c.byref(launch), None) == 0
+        cl_release(new)
+        assert last_error(ctx) == 0
+    print('PASS: MVPU restart, discovery, direct rebuild and stale kernel ID isolation')
+
+
 def exercise_parallel(path, daemon, pool):
     ctx = connect_ready(path, daemon)
     mvpu_sock = os.path.join(os.path.dirname(path), b'mvpu.sock')
@@ -468,53 +532,150 @@ def exercise_parallel(path, daemon, pool):
     daemon.stdin.write(b'C')
     dla = open_fd(ctx, model, None)
     assert dla and daemon.stdout.read(1) == b'C'
-    with subprocess.Popen([build / 'test-mvpud', '--socket', mvpu_sock,
-                           '--mvpu-lib', build / 'mock-mvpu.so']) as mvpu:
+    with mvpu_service(mvpu_sock):
+        caps = Caps()
+        assert get_caps(ctx, c.byref(caps)) == 0 and caps.backends & 2
+        source = b'__kernel void ping(void) {}'
+        assert not cl_build(ctx, b'unknown', source) and last_error(ctx) == -7
+        kernel = cl_build(ctx, b'ping', source)
+        assert kernel
+        # Neither a zero ID nor another connection's kernel can be closed.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+            peer.connect(mvpu_sock)
+            peer.settimeout(2)
+            assert struct.unpack('=IIi', peer.recv(12)) == (0x524e5055, PROTOCOL, 0)
+            for sid in (0, 1):
+                peer.sendall(struct.pack('=IIIIQQII', 0x524e5055, PROTOCOL, 4, 0, sid, 0, 0, 0))
+                assert struct.unpack('=IIiI', peer.recv(4096)) == (0x524e5055, PROTOCOL, -2, 4)
+        # Each daemon issued ID 1. The synchronous call owns the npud
+        # stream until its runtime checkpoint is released below.
+        pending = pool.submit(run_sync, dla, c.byref(c.c_int(src)), 1,
+                              c.byref(c.c_int(dst)), 1, None)
+        assert daemon.stdout.read(1) == b'R'
         try:
-            for _ in range(200):
-                if os.path.exists(mvpu_sock):
-                    break
-                assert mvpu.poll() is None
-                time.sleep(.01)
-            caps = Caps()
-            assert get_caps(ctx, c.byref(caps)) == 0 and caps.backends & 2
-            source = b'__kernel void ping(void) {}'
-            assert not cl_build(ctx, b'unknown', source) and last_error(ctx) == -7
-            kernel = cl_build(ctx, b'ping', source)
-            assert kernel
-            # Neither a zero ID nor another connection's kernel can be closed.
-            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
-                peer.connect(mvpu_sock)
-                peer.settimeout(2)
-                assert struct.unpack('=IIi', peer.recv(12)) == (0x524e5055, PROTOCOL, 0)
-                for sid in (0, 1):
-                    peer.sendall(struct.pack('=IIIIQQII', 0x524e5055, PROTOCOL, 4, 0, sid, 0, 0, 0))
-                    assert struct.unpack('=IIiI', peer.recv(4096)) == (0x524e5055, PROTOCOL, -2, 4)
-            # Each daemon issued ID 1. The synchronous call owns the npud
-            # stream until its runtime checkpoint is released below.
-            pending = pool.submit(run_sync, dla, c.byref(c.c_int(src)), 1,
-                                  c.byref(c.c_int(dst)), 1, None)
-            assert daemon.stdout.read(1) == b'R'
-            try:
-                launch = Launch(dim=1, gsz=(1, 0, 0))
-                profile = Profile()
-                call = pool.submit(cl_run, kernel, c.byref(launch), c.byref(profile))
-                assert call.result(timeout=2) == 0 and profile.flags == 7
-                assert not pending.done()
-                pool.submit(cl_release, kernel).result(timeout=2)
-                assert last_error(ctx) == 0 and not pending.done()
-            finally:
-                daemon.stdin.write(b'R')
-            assert pending.result(timeout=2) == 0
-            check_path(ctx, dla, DIRECT)
-            close(dla)
-            disconnect(ctx)
-            print('PASS: MVPU launch and release during blocked DLA run on one context')
+            launch = Launch(dim=1, gsz=(1, 0, 0))
+            profile = Profile()
+            call = pool.submit(cl_run, kernel, c.byref(launch), c.byref(profile))
+            assert call.result(timeout=2) == 0 and profile.flags == 7
+            assert not pending.done()
+            pool.submit(cl_release, kernel).result(timeout=2)
+            assert last_error(ctx) == 0 and not pending.done()
         finally:
-            mvpu.terminate()
-            assert mvpu.wait(timeout=3) == 0
+            daemon.stdin.write(b'R')
+        assert pending.result(timeout=2) == 0
+        check_path(ctx, dla, DIRECT)
+        print('PASS: MVPU launch and release during blocked DLA run on one context')
+    exercise_mvpu_restart(ctx, mvpu_sock)
+    check_path(ctx, dla, DIRECT)
+    close(dla)
+    disconnect(ctx)
     for fd in (model, src, dst):
         os.close(fd)
+
+
+def exercise_enqueue(daemon, handle, inputs, outputs, depth):
+    def enqueue(mode):
+        os.pwrite(inputs[0], mode, 1)
+        job, event = u64(), c.c_int()
+        assert submit(handle, inputs, 2, outputs, 2, c.byref(job), c.byref(event)) == 0
+        return job.value, event.value
+
+    def collect(job, event, expected):
+        assert select.select([event], [], [], 2)[0]
+        assert os.read(event, 8) == struct.pack('Q', 1)
+        os.close(event)
+        profile = Profile()
+        assert wait(handle, job, 0, c.byref(profile)) == expected
+        if not expected:
+            assert profile.flags == 15 and not profile.transfer
+
+    # Neither a rejected request nor a callback error may be replayed.
+    for mode in (b'R', b'E'):
+        collect(*enqueue(mode), -7)
+    job, event = enqueue(b'I')
+    assert daemon.stdout.read(1) == b'I'
+    assert wait(handle, job, 0, None) == -10 and cancel(handle, job) == -6
+    assert not select.select([event], [], [], 0)[0]
+    daemon.stdin.write(b'I')
+    collect(job, event, 0)
+
+    # Hold every native completion. Use distinct outputs and vendor ID zero
+    # for every request, then drop the model before the callbacks arrive.
+    pending = []
+    for _ in range(depth):
+        out = (c.c_int * 2)(temp_fd('sum'), temp_fd('product'))
+        for fd in out:
+            os.ftruncate(fd, 4096)
+        job, event = u64(), c.c_int()
+        os.pwrite(inputs[0], b'Q', 1)
+        assert submit(handle, inputs, 2, out, 2, c.byref(job), c.byref(event)) == 0
+        assert daemon.stdout.read(1) == b'Q'
+        assert cancel(handle, job.value) == -6 and wait(handle, job.value, 0, None) == -10
+        pending.append((event.value, out))
+    job, event = enqueue(b'Q')
+    assert cancel(handle, job) == 0
+    collect(job, event, -12)
+    close(handle)
+    assert not select.select([event for event, _ in pending], [], [], 0)[0]
+    daemon.stdin.write(b'Q' * depth)
+    for event, out in pending:
+        assert select.select([event], [], [], 2)[0]
+        assert [os.pread(fd, 1, 0) for fd in out] == [b'C', b'D']
+        for fd in (event, *out):
+            os.close(fd)
+    print(f'PASS: native enqueue depth {depth}, inline/error callbacks and detached release')
+
+
+def exercise_v6(path, daemon, forced, workers):
+    ctx = connect_ready(path, daemon)
+    caps = Caps()
+    assert get_caps(ctx, c.byref(caps)) == 0
+    assert caps.dla.metadata == 2 and caps.dla.options == (NO_CACHE | PRIORITY | LOW_LATENCY | BOOST_HINT)
+    model = temp_fd('multi')
+    os.write(model, b'two inputs and two outputs')
+    fds = [temp_fd(str(i)) for i in range(4)]
+    for i, fd in enumerate(fds):
+        os.ftruncate(fd, (i + 1) * 1024)
+    os.pwrite(fds[0], b'A', 0)
+    os.pwrite(fds[1], b'B', 0)
+    inputs, outputs = (c.c_int * 2)(*fds[:2]), (c.c_int * 2)(*fds[2:])
+
+    for priority, vendor in [(0, 1), (1, 0), (2, 1), (3, 2)]:
+        opts = Options(priority=priority, flags=LOW_LATENCY, boost=80, required=BOOST_HINT)
+        handle = open_fd(ctx, model, c.byref(opts))
+        assert handle and daemon.stdout.read(3) == bytes([2, vendor, 80])
+        info = ModelInfo()
+        assert get_info(handle, c.byref(info)) == 0
+        assert (info.num_inputs, info.num_outputs) == (2, 2)
+        assert (info.vendor_priority, info.effective.boost, info.ignored) == (vendor, 80, 0)
+        assert info.applied == LOW_LATENCY | BOOST_HINT | (PRIORITY if priority else 0)
+        assert [t.dtype for t in info.inputs[:2] + info.outputs[:2]] == [1, 6, 5, 0]
+        assert [t.flags for t in info.inputs[:2] + info.outputs[:2]] == [2, 2, 2, 0]
+        profile = Profile()
+        assert run_sync(handle, inputs, 2, outputs, 2, c.byref(profile)) == 0
+        assert bool(profile.flags & 8) != forced
+        assert run_sync(handle, inputs, 2, outputs, 2, c.byref(profile)) == 0
+        assert profile.flags == (7 if forced else 15)
+        assert [os.pread(fd, 1, 0) for fd in fds[2:]] == [b'C', b'D']
+        close(handle)
+
+    opts = Options(boost=13, required=BOOST_HINT)
+    assert not open_fd(ctx, model, c.byref(opts)) and last_error(ctx) == -11
+    assert daemon.stdout.read(3) == bytes([0, 1, 13])
+    opts.required = 0
+    handle = open_fd(ctx, model, c.byref(opts))
+    assert handle and daemon.stdout.read(3) == bytes([0, 1, 13])
+    assert get_info(handle, c.byref(info)) == 0 and info.ignored == BOOST_HINT
+    assert not info.applied and not info.effective.boost
+    if forced:
+        close(handle)
+    else:
+        assert run_sync(handle, inputs, 2, outputs, 2, None) == 0
+        exercise_enqueue(daemon, handle, inputs, outputs, min(2, workers))
+    disconnect(ctx)
+    for fd in [model, *fds]:
+        os.close(fd)
+    print(f'PASS: RuntimeV2 multi-I/O, QoS and dtype (force_copy={forced})')
 
 
 def exercise_recovery(path, daemon, pool):
@@ -570,19 +731,22 @@ def exercise_recovery(path, daemon, pool):
     print('PASS: admission, bounded waits, queue expiry, per-model DMA-BUF mode')
 
 
-def run(tmp, threads, forced=False, workers=None, recovery=False, parallel=False):
+def run(tmp, threads, forced=False, workers=None, recovery=False, parallel=False, v6=False):
     sock = os.fsencode(tmp + '/npu.sock')
     args = ['--no-dmabuf-fd'] if forced else []
     if recovery:
         args.extend(['--job-timeout-ms', '150'])
     if workers is not None:
         args.extend(['--workers', str(workers)])
+    runtime = 'mock-neuron_v6.so' if v6 else 'mock-neuron.so'
     with subprocess.Popen([build / 'test-npud', '--socket', sock, '--runtime-lib',
-                           build / 'mock-neuron.so', '--dma-heap', '/dev/null', *args],
+                           build / runtime, '--dma-heap', '/dev/null', *args],
                           stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, bufsize=0) as proc:
         try:
-            if parallel:
+            if v6:
+                exercise_v6(sock, proc, forced, workers or 2)
+            elif parallel:
                 exercise_parallel(sock, proc, threads)
             elif recovery:
                 exercise_recovery(sock, proc, threads)
@@ -605,4 +769,7 @@ with tempfile.TemporaryDirectory(prefix='npud-test-') as tmp, ThreadPoolExecutor
     run(tmp, threads, workers=1)
     run(tmp, threads, workers=1, recovery=True)
     run(tmp, threads, workers=1, parallel=True)
+    run(tmp, threads, v6=True, workers=3)
+    run(tmp, threads, v6=True, workers=1)
+    run(tmp, threads, v6=True, forced=True)
 print('PASS: test_rpc')

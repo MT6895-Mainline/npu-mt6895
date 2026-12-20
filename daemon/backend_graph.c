@@ -36,7 +36,7 @@ enum neuron_operand_code {
 	NEURON_TENSOR_FLOAT16       = 8,
 	NEURON_TENSOR_BOOL8         = 9,
 	NEURON_TENSOR_QUANT16_ASYMM = 12,
-	NEURON_TENSOR_QUANT8_SYMM_SIGNED = 13,
+	NEURON_TENSOR_QUANT8_SYMM = 13,
 };
 
 enum neuron_op_code {
@@ -168,6 +168,7 @@ struct npu_backend_caps graph_caps(void)
 struct jcur {
 	const char *p;
 	const char *end;
+	bool unsupported;
 };
 
 static void j_ws(struct jcur *c)
@@ -201,8 +202,11 @@ static int j_string(struct jcur *c, char *out, size_t cap)
 			else if (ch == 'r') ch = '\r';
 			else if (ch == 't') ch = '\t';
 		}
-		if (out && n + 1 < cap)
+		if (out) {
+			if (!ch || n + 1 >= cap)
+				return -1;
 			out[n++] = ch;
+		}
 	}
 	if (c->p >= c->end || *c->p != '"')
 		return -1;
@@ -298,7 +302,7 @@ static int parse_tensor_type(const char *name)
 	if (!strcasecmp(name, "float16")) return NEURON_TENSOR_FLOAT16;
 	if (!strcasecmp(name, "bool") || !strcasecmp(name, "bool8")) return NEURON_TENSOR_BOOL8;
 	if (!strcasecmp(name, "uint16"))  return NEURON_TENSOR_QUANT16_ASYMM;
-	if (!strcasecmp(name, "int8"))    return NEURON_TENSOR_QUANT8_SYMM_SIGNED;
+	if (!strcasecmp(name, "int8"))    return NEURON_TENSOR_QUANT8_SYMM;
 	return -1;
 }
 
@@ -357,7 +361,7 @@ struct g_spec {
 
 static int parse_opcode_obj(struct jcur *c, struct g_opcode *op)
 {
-	op->builtin_code = 32;
+	op->builtin_code = -1;
 	op->custom_code[0] = '\0';
 	if (j_char(c, '{') != 0) return -1;
 	j_ws(c);
@@ -420,7 +424,15 @@ static int parse_tensor_obj(struct jcur *c, struct g_tensor *t)
 			double v = 0;
 			if (j_number(c, &v) || v < INT32_MIN || v > INT32_MAX || (int32_t)v != v) return -1;
 			t->zero_point = (int32_t)v;
+		} else if (!strcmp(key, "buffer")) {
+			double v;
+			if (j_number(c, &v) || v < 0 || v > UINT32_MAX || (uint32_t)v != v) return -1;
+			if (v != 0)
+				c->unsupported = true;
 		} else {
+			if (!strcmp(key, "data") || !strcmp(key, "value") ||
+			    !strcmp(key, "weights") || !strcmp(key, "quantization"))
+				c->unsupported = true;
 			if (j_skip(c, 0) != 0) return -1;
 		}
 		j_ws(c);
@@ -447,6 +459,10 @@ static int parse_op_obj(struct jcur *c, struct g_op *op)
 		} else if (!strcmp(key, "outputs")) {
 			if (j_uint_array(c, op->outs, MAX_OP_IO, &op->num_out) != 0) return -1;
 		} else {
+			/* Unknown operator attributes can change the result, e.g.
+			 * a SOFTMAX beta or a fused activation. */
+			if (strcmp(key, "name"))
+				c->unsupported = true;
 			if (j_skip(c, 0) != 0) return -1;
 		}
 		j_ws(c);
@@ -541,8 +557,8 @@ static int parse_graph_json(const char *json, size_t len, struct g_spec *g)
 	j_ws(&cur);
 	if (cur.p != cur.end || !g->num_opcodes || !g->num_tensors || !g->num_ops ||
 	    !g->num_in || !g->num_out)
-		return -1;
-	return 0;
+		return NPU_ERR_PROTO;
+	return cur.unsupported ? NPU_ERR_UNSUPPORTED : NPU_OK;
 }
 
 static int add_scalar_i32(void *model, int32_t *next_idx, int32_t val)
@@ -609,6 +625,15 @@ static bool valid_indices(const struct g_spec *g, const struct g_op *op)
 		if (op->outs[k] >= g->num_tensors)
 			return false;
 	return true;
+}
+
+static int graph_priority(uint32_t priority)
+{
+	switch (priority) {
+	case NPU_PRIO_LOW:  return 90;
+	case NPU_PRIO_HIGH: return 110;
+	default:            return 100;
+	}
 }
 
 static int compile_graph(struct graph_instance *ctx, const struct g_spec *g,
@@ -678,8 +703,8 @@ static int compile_graph(struct graph_instance *ctx, const struct g_spec *g,
 	if (g_na.comp_create(model, &comp) != 0 || !comp)
 		goto fail;
 	if (opts->priority && g_na.comp_set_priority &&
-	    !g_na.comp_set_priority(comp, vendor_priority(opts->priority)))
-		options->vendor_priority = vendor_priority(opts->priority);
+	    !g_na.comp_set_priority(comp, graph_priority(opts->priority)))
+		options->vendor_priority = graph_priority(opts->priority);
 	if (opts->compile_opts[0] && g_na.comp_set_opt && !g_na.comp_set_opt(comp, opts->compile_opts))
 		options->applied |= NPU_OPT_COMPILE_OPTS;
 	if (finish_options(options, opts)) {
@@ -715,7 +740,7 @@ static int tensor_desc(const struct g_tensor *t, struct npu_tensor_desc *desc)
 	case NEURON_TENSOR_QUANT8_ASYMM:
 		dtype = NPU_DTYPE_UINT8; elem = 1; quantized = true; max_zero = UINT8_MAX;
 		break;
-	case NEURON_TENSOR_QUANT8_SYMM_SIGNED:
+	case NEURON_TENSOR_QUANT8_SYMM:
 		dtype = NPU_DTYPE_INT8; elem = 1; quantized = true;
 		break;
 	case NEURON_TENSOR_QUANT16_SYMM:
@@ -763,6 +788,27 @@ static int graph_info(const struct g_spec *spec, struct model_instance *info)
 		int code = oc->custom_code[0] ? parse_op_code(oc->custom_code) : oc->builtin_code;
 		if (code < 0)
 			return NPU_ERR_PROTO;
+		/* The JSON format currently supplies tensor operands only.
+		 * Convolutions and pooling need scalar parameters we cannot bind. */
+		switch (code) {
+		case NEURON_OP_CONV_2D:
+		case NEURON_OP_DEPTHWISE_CONV_2D:
+		case NEURON_OP_AVERAGE_POOL_2D:
+		case NEURON_OP_MAX_POOL_2D:
+			return NPU_ERR_UNSUPPORTED;
+		case NEURON_OP_ADD:
+		case NEURON_OP_MUL:
+		case NEURON_OP_SUB:
+			if (op->num_in != 2 || op->num_out != 1)
+				return NPU_ERR_PROTO;
+			break;
+		case NEURON_OP_RELU1:
+		case NEURON_OP_SOFTMAX:
+		case NEURON_OP_TANH:
+			if (op->num_in != 1 || op->num_out != 1)
+				return NPU_ERR_PROTO;
+			break;
+		}
 		if (code == NEURON_OP_LOGISTIC || code == NEURON_OP_RELU || code == NEURON_OP_RELU6) {
 			if (op->num_in != 1 || op->num_out != 1)
 				return NPU_ERR_PROTO;
@@ -793,9 +839,13 @@ static int graph_info(const struct g_spec *spec, struct model_instance *info)
 	return NPU_OK;
 }
 
-static int graph_run_model(struct model_instance *m, const int *fds, size_t nfds,
-		    struct npu_profile *profile)
+static int graph_run_model(struct inference_job *job, struct npu_profile *profile,
+			   struct npu_completion *completion)
 {
+	(void)completion;
+	struct model_instance *m = job->model;
+	const int *fds = job->fds;
+	size_t nfds = job->nfds;
 	struct graph_instance *ctx = (struct graph_instance *)m;
 	void *exec = NULL;
 	void *mems[NPU_MAX_IO * 2] = {0};
@@ -843,7 +893,7 @@ static void destroy_graph(struct model_instance *m)
 
 static const struct model_ops graph_ops = {
 	.backend = NPU_BACKEND_GRAPH,
-	.run = graph_run_model,
+	.start = graph_run_model,
 	.destroy = destroy_graph,
 };
 
@@ -867,9 +917,9 @@ int graph_compile_json(struct inference_session *s, int fd, size_t len,
 	struct g_spec *spec = calloc(1, sizeof(*spec));
 	if (!ctx || !spec)
 		rc = NPU_ERR_NOMEM;
-	else if (parse_graph_json(json, len, spec))
-		rc = NPU_ERR_PROTO;
 	else
+		rc = parse_graph_json(json, len, spec);
+	if (!rc)
 		rc = graph_info(spec, &ctx->base);
 	if (!rc)
 		rc = begin_options(&ctx->base.options, opts, graph_caps());
@@ -885,6 +935,7 @@ int graph_compile_json(struct inference_session *s, int fd, size_t len,
 		ctx->json = json;
 		ctx->len = len;
 		ctx->base.dmabuf_mode = NPU_DMABUF_DIRECT;
+		ctx->base.job_size = sizeof(struct inference_job);
 		publish_model(s, slot, &ctx->base);
 	}
 	return rc;

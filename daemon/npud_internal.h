@@ -26,22 +26,18 @@ static inline bool edma_iova32(uint64_t addr, uint64_t bytes, uint32_t *out)
 	return true;
 }
 
-/* Only vendor QoS APIs use this scale. The scheduler uses NPU_PRIO_*. */
-static inline uint8_t vendor_priority(uint32_t priority)
-{
-	switch (priority) {
-	case NPU_PRIO_LOW:  return 90;
-	case NPU_PRIO_HIGH: return 110;
-	default:            return 100;
-	}
-}
-
 struct model_instance;
+
+struct inference_job {
+	struct model_instance *model;
+	size_t nfds;
+	int fds[NPU_MAX_IO * 2];
+};
 
 struct model_ops {
 	uint32_t backend;
-	int (*run)(struct model_instance *model, const int *fds, size_t nfds,
-		   struct npu_profile *profile);
+	int (*start)(struct inference_job *job, struct npu_profile *profile,
+		     struct npu_completion *done);
 	void (*destroy)(struct model_instance *model);
 };
 
@@ -50,6 +46,7 @@ struct model_ops {
 struct model_instance {
 	const struct model_ops *ops;
 	size_t slot;
+	size_t job_size; /* inference_job plus backend storage for this model */
 	_Atomic uint32_t dmabuf_mode;
 	struct npu_option_status options;
 	uint32_t num_inputs;

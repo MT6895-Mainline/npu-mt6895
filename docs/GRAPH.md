@@ -2,6 +2,8 @@
 
 The daemon parses one JSON subgraph and compiles it with the Neuron C API in `libneuronusdk_adapter.mtk.so.6`. The client passes JSON text to `npu_graph_compile_json()`. The maximum length is 2 MiB.
 
+The JSON interface accepts tensor inputs and outputs. For ADD, MUL and SUB it supplies the activation scalar for no fused activation. For SOFTMAX it supplies a beta of 1. Unsupported operator attributes, embedded tensor constants, convolutions and pooling return `NPU_ERR_UNSUPPORTED` before vendor compilation. These operations require parameters the current JSON interface cannot bind. For models with weights, compile the model to DLA first.
+
 ## Activation types on Redmi K50
 
 **Use quantized UINT8 inputs and outputs for RELU, RELU6 and LOGISTIC on MT6895.** The vendor compiler can return `6` from `NeuronCompilation_finish` for FP32 activations. The daemon now checks these types before compilation. A mismatched graph returns a null graph handle and `npu_last_error(ctx)` reports `NPU_ERR_BACKEND` (-7). The runtime does not silently quantize a floating-point graph.
